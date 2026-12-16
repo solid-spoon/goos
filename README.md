@@ -86,4 +86,4 @@ go test -race ./...
 
 ## License
 
-MIT
+Apache-2.0
