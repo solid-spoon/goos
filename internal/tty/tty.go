@@ -126,6 +126,16 @@ func (t *TTYManager) WriteConsole(idx int, s string) {
 	}
 }
 
+// CommitConsoleBuffer appends data to a console buffer without echoing it to the host.
+func (t *TTYManager) CommitConsoleBuffer(idx int, s string) {
+	if idx < 0 || idx > 2 || s == "" {
+		return
+	}
+	t.mu.Lock()
+	t.consoles[idx].Buf.WriteString(s)
+	t.mu.Unlock()
+}
+
 // WriteHost writes directly to the host terminal without saving to the console buffer.
 // It is used for interactive line editing, such as echo, redraws, and cursor movement.
 // The caller commits the line to Buf once, when Enter is pressed.

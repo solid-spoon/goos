@@ -49,6 +49,20 @@ func TestWriteHostDoesNotTouchBuffer(t *testing.T) {
 	}
 }
 
+func TestCommitConsoleBufferDoesNotEchoToHost(t *testing.T) {
+	var host bytes.Buffer
+	tm := NewTTYManager(&host)
+
+	tm.CommitConsoleBuffer(0, "prompt> command\n")
+
+	if got := tm.Console(0).Buf.String(); got != "prompt> command\n" {
+		t.Fatalf("buffer want committed input, got %q", got)
+	}
+	if host.Len() != 0 {
+		t.Fatalf("buffer commit must not echo to host, got %q", host.String())
+	}
+}
+
 func TestSwitchRepaints(t *testing.T) {
 	var host bytes.Buffer
 	tm := NewTTYManager(&host)

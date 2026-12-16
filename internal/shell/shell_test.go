@@ -1,6 +1,8 @@
 package shell
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"strings"
 	"testing"
@@ -46,6 +48,48 @@ func TestShellEchoAndPwd(t *testing.T) {
 	}
 	if out := eval(t, sh, "pwd"); out != "/home/user\n" {
 		t.Fatalf("pwd: %q", out)
+	}
+}
+
+func TestRunREPLDoesNotEchoInputTwice(t *testing.T) {
+	sh, cancel := testEnv(t)
+	defer cancel()
+
+	var host bytes.Buffer
+	sh.TTY = tty.NewTTYManager(&host)
+	RunREPL(context.Background(), sh, bufio.NewReader(strings.NewReader("help\n")))
+
+	const prompt = "user@goos:/home/user$ "
+	if got := sh.TTY.Console(0).Buf.String(); !strings.Contains(got, prompt+"help\n") {
+		t.Fatalf("console buffer must retain prompt and full command, got %q", got)
+	}
+	if got := host.String(); !strings.Contains(got, prompt+"help\r\nCommands:") {
+		t.Fatalf("host should show the edited command once before command output, got %q", got)
+	}
+	if strings.Contains(host.String(), prompt+"helphelp\r\n") {
+		t.Fatalf("host echoed the command twice, got %q", host.String())
+	}
+}
+
+func TestShellClearCommand(t *testing.T) {
+	sh, cancel := testEnv(t)
+	defer cancel()
+
+	var host bytes.Buffer
+	sh.TTY = tty.NewTTYManager(&host)
+	sh.TTY.WriteConsole(0, "old screen contents")
+
+	if out := eval(t, sh, "clear"); out != "" {
+		t.Fatalf("clear should not produce output, got %q", out)
+	}
+	if got := sh.TTY.Console(0).Buf.String(); got != "" {
+		t.Fatalf("clear should empty the active console buffer, got %q", got)
+	}
+	if !strings.Contains(host.String(), "\x1b[2J") {
+		t.Fatalf("clear should redraw the host screen, got %q", host.String())
+	}
+	if out := eval(t, sh, "help"); !strings.Contains(out, "clear") {
+		t.Fatalf("help should list clear, got %q", out)
 	}
 }
 

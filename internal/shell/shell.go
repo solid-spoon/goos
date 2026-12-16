@@ -117,9 +117,11 @@ func (s *ShellEnv) execStage(ctx context.Context, cmd Command, stdin string, vc 
 	var stdout strings.Builder
 	switch cmd.Name {
 	case "help":
-		stdout.WriteString("Commands: help ls cd pwd mkdir cat echo rm cp ps kill asm run top sync edit shutdown\n")
+		stdout.WriteString("Commands: help clear ls cd pwd mkdir cat echo rm cp ps kill asm run top sync edit shutdown\n")
 		stdout.WriteString("Features: pipes (|), redirect (> >>), background (&), Alt+1..3 virtual consoles\n")
 		stdout.WriteString("Extras: grep [-v] pat, wc [-l|-w|-c], history, fg <pid>, reap, uptime\n")
+	case "clear":
+		s.TTY.ClearConsole(s.TTY.ActiveIndex())
 	case "pwd":
 		stdout.WriteString(vc.Cwd + "\n")
 	case "cd":
@@ -487,9 +489,15 @@ func RunREPL(ctx context.Context, sh *ShellEnv, reader *bufio.Reader) {
 			}
 			return
 		}
-		// Commit the input line to the screen buffer: command text plus newline
-		// (the prompt was committed to Buf at the start of the loop).
-		sh.TTY.WriteConsole(idx, line+"\n")
+		// Alt+1..3 switches consoles from inside the line editor. Do not commit
+		// that abandoned line or emit a newline on the newly active console.
+		if sh.TTY.ActiveIndex() != idx {
+			continue
+		}
+		// The editor already drew the input on the host. Commit it to the console
+		// buffer and print only the line ending, avoiding a second echo.
+		sh.TTY.CommitConsoleBuffer(idx, line+"\n")
+		sh.TTY.WriteHost("\n")
 		if strings.HasPrefix(line, "edit ") {
 			target := strings.TrimSpace(strings.TrimPrefix(line, "edit "))
 			runMiniEditor(ctx, sh, target, reader)
@@ -531,7 +539,6 @@ func readEditedLine(reader *bufio.Reader, sh *ShellEnv, idx int, vc *tty.VConsol
 		}
 		switch {
 		case b == 0x03: // Ctrl+C — abort the current line
-			sh.TTY.WriteHost("\r\n")
 			return "", nil
 		case b == 0x04: // Ctrl+D — EOF
 			if len(buf) == 0 {
