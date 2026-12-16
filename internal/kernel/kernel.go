@@ -1,6 +1,6 @@
-// Package kernel реализует микроядро GoOS: реестр модулей, per-module
-// почтовые ящики, супервизор с перезапуском после паники и шину системных
-// событий (pub/sub). Все межмодульное взаимодействие идёт через сообщения.
+// Package kernel implements the GoOS microkernel: a module registry, per-module
+// mailboxes, a supervisor that restarts panicked modules, and a system event
+// bus (pub/sub). Modules communicate exclusively through messages.
 package kernel
 
 import (
@@ -10,19 +10,19 @@ import (
 	"time"
 )
 
-// MsgKind — тип сообщения.
+// MsgKind identifies the kind of message.
 type MsgKind int
 
 const (
-	// MsgCall — синхронный запрос с обязательным ответом.
+	// MsgCall is a synchronous request that requires a reply.
 	MsgCall MsgKind = iota
-	// MsgCast — асинхронное уведомление без ответа.
+	// MsgCast is an asynchronous notification without a reply.
 	MsgCast
-	// MsgEvent — событие, broadcast по теме подписчикам.
+	// MsgEvent is an event broadcast to subscribers of a topic.
 	MsgEvent
 )
 
-// Message — универсальная конверт между модулями.
+// Message is a generic envelope for inter-module communication.
 type Message struct {
 	Kind    MsgKind
 	From    string
@@ -32,13 +32,13 @@ type Message struct {
 	Reply   chan Reply
 }
 
-// Reply — ответ на MsgCall.
+// Reply is the response to a MsgCall.
 type Reply struct {
 	Data any
 	Err  error
 }
 
-// Module — сервис, работающий под управлением ядра.
+// Module is a service managed by the kernel.
 type Module interface {
 	Name() string
 	Run(ctx context.Context, k *Kernel, in <-chan Message) error
@@ -49,7 +49,7 @@ type subEntry struct {
 	ch chan Message
 }
 
-// Kernel — микроядро: реестр модулей, ящики, супервизор, шина событий.
+// Kernel is the microkernel, with a module registry, mailboxes, supervisor, and event bus.
 type Kernel struct {
 	mu      sync.RWMutex
 	modules map[string]Module
@@ -59,7 +59,7 @@ type Kernel struct {
 	wg      sync.WaitGroup
 }
 
-// NewKernel создаёт пустое ядро.
+// NewKernel creates an empty kernel.
 func NewKernel() *Kernel {
 	return &Kernel{
 		modules: make(map[string]Module),
@@ -68,7 +68,7 @@ func NewKernel() *Kernel {
 	}
 }
 
-// Register запускает модуль под супервизором ядра.
+// Register starts a module under the kernel supervisor.
 func (k *Kernel) Register(ctx context.Context, m Module) {
 	name := m.Name()
 	in := make(chan Message, 64)
@@ -82,7 +82,7 @@ func (k *Kernel) Register(ctx context.Context, m Module) {
 	go k.supervise(ctx, name, in)
 }
 
-// supervise перезапускает модуль после паники (с cooldown 150 мс).
+// supervise restarts a module after a panic, with a 150 ms cooldown.
 func (k *Kernel) supervise(ctx context.Context, name string, in chan Message) {
 	defer k.wg.Done()
 	for {
@@ -122,7 +122,7 @@ func (k *Kernel) runModuleOnce(ctx context.Context, m Module, in <-chan Message)
 	return m.Run(ctx, k, in)
 }
 
-// Cast отправляет асинхронное сообщение в ящик модуля target (без ответа).
+// Cast sends an asynchronous message to the target module mailbox.
 func (k *Kernel) Cast(from, target, action string, payload any) error {
 	k.mu.RLock()
 	in, ok := k.inboxes[target]
@@ -139,7 +139,7 @@ func (k *Kernel) Cast(from, target, action string, payload any) error {
 	}
 }
 
-// Call отправляет синхронный запрос модулю target и ждёт ответа (с ctx).
+// Call sends a synchronous request to the target module and waits for its reply or context cancellation.
 func (k *Kernel) Call(ctx context.Context, from, target, action string, payload any) (any, error) {
 	k.mu.RLock()
 	in, ok := k.inboxes[target]
@@ -162,8 +162,8 @@ func (k *Kernel) Call(ctx context.Context, from, target, action string, payload 
 	}
 }
 
-// Subscribe подписывает канал на тему; возвращает канал и функцию отписки.
-// Сообщения бросаются при переполнении буфера (не блокируя издателя).
+// Subscribe registers a channel for a topic and returns an unsubscribe function.
+// Messages are dropped when the buffer is full so publishers never block.
 func (k *Kernel) Subscribe(topic string, buf int) (<-chan Message, func()) {
 	if buf <= 0 {
 		buf = 16
@@ -190,7 +190,7 @@ func (k *Kernel) Subscribe(topic string, buf int) (<-chan Message, func()) {
 	return ch, unsub
 }
 
-// Publish рассылает событие всем подписчикам темы (non-blocking).
+// Publish broadcasts an event to all topic subscribers without blocking.
 func (k *Kernel) Publish(topic string, payload any) {
 	k.mu.RLock()
 	list := append([]subEntry(nil), k.subs[topic]...)
@@ -205,26 +205,26 @@ func (k *Kernel) Publish(topic string, payload any) {
 	}
 }
 
-// Wait ждёт завершения всех супервизоров модулей.
+// Wait blocks until all module supervisors have exited.
 func (k *Kernel) Wait() {
 	k.wg.Wait()
 }
 
-// ReplyOK отправляет успешный ответ на MsgCall (безопасно при nil Reply).
+// ReplyOK sends a successful MsgCall reply; it is safe when Reply is nil.
 func ReplyOK(msg Message, data any) {
 	if msg.Reply != nil {
 		msg.Reply <- Reply{Data: data}
 	}
 }
 
-// ReplyErr отправляет ошибку в ответ на MsgCall (безопасно при nil Reply).
+// ReplyErr sends an error reply to MsgCall; it is safe when Reply is nil.
 func ReplyErr(msg Message, err error) {
 	if msg.Reply != nil {
 		msg.Reply <- Reply{Err: err}
 	}
 }
 
-// Системные темы событий.
+// System event topics.
 const (
 	TopicKernelPanic = "kernel.panic"
 	TopicProcSpawn   = "proc.spawn"

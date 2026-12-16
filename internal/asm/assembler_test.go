@@ -5,10 +5,10 @@ import (
 	"strings"
 	"testing"
 
-	"goos/internal/vm"
+	"github.com/solid-spoon/goos/internal/vm"
 )
 
-// instrBytes декодирует бинарник GoOS и возвращает тело программы.
+// instrBytes decodes a GoOS binary and returns the program body.
 func instrBytes(t *testing.T, raw []byte) []byte {
 	t.Helper()
 	code, err := DecodeBinary(raw)
@@ -99,14 +99,14 @@ func TestAssembleArithmetic(t *testing.T) {
 }
 
 func TestAssembleLabelForwardReference(t *testing.T) {
-	// Форвардная ссылка: JMP ссылается на метку, определённую ниже.
+	// Forward reference: JMP targets a label defined later.
 	src := "MOV R0, 7\nJMP done\nMOV R0, 99\ndone:\nSYSCALL 1\nHLT\n"
 	raw, err := Assemble(src)
 	if err != nil {
 		t.Fatalf("Assemble: %v", err)
 	}
 	code := instrBytes(t, raw)
-	// MOVImm=9 байт, JMP=5 байт; done: расположена на 9+5+9=23.
+	// MOVImm is 9 bytes and JMP is 5; done is at offset 9+5+9=23.
 	wantAddr := uint32(9 + 5 + 9)
 	if op := code[9]; op != vm.OpJMP {
 		t.Fatalf("want OpJMP at offset 9, got 0x%02x", op)
@@ -123,14 +123,14 @@ func TestAssembleBackwardLabel(t *testing.T) {
 		t.Fatalf("Assemble: %v", err)
 	}
 	code := instrBytes(t, raw)
-	// loop: = 0; JMP — после MOV (offset 9), цель 0.
+	// loop is at offset 0; JMP follows MOV at offset 9 and targets 0.
 	if addr := u32(t, code, 10); addr != 0 {
 		t.Fatalf("backward JMP want 0, got %d", addr)
 	}
 }
 
 func TestAssembleCommentsAndCase(t *testing.T) {
-	src := "; это комментарий\n# и это тоже\n  mov r0, 5 \nHLT ; конец\n"
+	src := "; this is a comment\n# this is also a comment\n  mov r0, 5 \nHLT ; end\n"
 	raw, err := Assemble(src)
 	if err != nil {
 		t.Fatalf("Assemble: %v", err)
@@ -165,15 +165,15 @@ func TestAssembleHexAndLabelOperands(t *testing.T) {
 
 func TestAssembleErrors(t *testing.T) {
 	cases := []string{
-		"MOV R8, 5",       // невалидный регистр назначения
-		"MOV R0, R9",      // невалидный регистр-источник
-		"ADD R0, XYZ",     // невалидный регистр
-		"BOGUS R0",        // неизвестная инструкция
-		"MOV R0",          // мало операндов
-		"SYSCALL",         // нет номера
-		"PUSH R9",         // невалидный регистр
-		"MOV R0, nosuch",  // неразрешённая метка/число
-		"JMP unknown_lbl", // неразрешённая метка
+		"MOV R8, 5",       // invalid destination register
+		"MOV R0, R9",      // invalid source register
+		"ADD R0, XYZ",     // invalid register
+		"BOGUS R0",        // unknown instruction
+		"MOV R0",          // too few operands
+		"SYSCALL",         // missing number
+		"PUSH R9",         // invalid register
+		"MOV R0, nosuch",  // unresolved label or number
+		"JMP unknown_lbl", // unresolved label
 	}
 	for _, src := range cases {
 		if _, err := Assemble(src); err == nil {
@@ -183,7 +183,7 @@ func TestAssembleErrors(t *testing.T) {
 }
 
 func TestAssembleEmptyIsValid(t *testing.T) {
-	// Пустая программа (только комментарии) — валидна, код пуст.
+	// An empty program containing only comments is valid and produces no code.
 	raw, err := Assemble("; nothing here\n")
 	if err != nil {
 		t.Fatalf("comments-only source should assemble: %v", err)
@@ -201,7 +201,7 @@ func TestDecodeBinaryHeaderErrors(t *testing.T) {
 	if _, err := DecodeBinary([]byte(MagicGoOS)); err == nil {
 		t.Fatal("DecodeBinary should reject truncated header (no size)")
 	}
-	// Размер больше фактического тела -> truncated.
+	// A declared size larger than the available body is truncated.
 	bad := []byte(MagicGoOS)
 	var sz [4]byte
 	binary.LittleEndian.PutUint32(sz[:], 999)

@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-// fakeProc — заглушка источника /proc/meminfo.
+// fakeProc is a stub data source for /proc/meminfo.
 type fakeProc struct{ n int }
 
 func (f fakeProc) ProcCount() int { return f.n }
@@ -27,7 +27,7 @@ func TestCRUDRoundTrip(t *testing.T) {
 		t.Fatalf("ReadFile want 'hello', got %q err=%v", b, err)
 	}
 
-	// Перезапись.
+	// Overwrite.
 	if err := v.WriteFile("/home/user/a.txt", []byte("bye"), false); err != nil {
 		t.Fatalf("overwrite: %v", err)
 	}
@@ -76,18 +76,18 @@ func TestListDir(t *testing.T) {
 	if len(entries) != 2 {
 		t.Fatalf("want 2 entries, got %d: %v", len(entries), entries)
 	}
-	// Сортировка по имени.
+	// Entries are sorted by name.
 	if !strings.Contains(entries[0], "x.txt") || !strings.Contains(entries[1], "y.txt") {
 		t.Fatalf("entries not sorted: %v", entries)
 	}
 
-	// ListDir файла — одна запись с размером.
+	// Listing a file returns one entry with its size.
 	one, err := v.ListDir("/home/user/x.txt")
 	if err != nil || len(one) != 1 || !strings.Contains(one[0], "x.txt") {
 		t.Fatalf("ListDir(file) want 1 entry, got %v err=%v", one, err)
 	}
 
-	// Корень содержит системные каталоги.
+	// The root contains the system directories.
 	root, err := v.ListDir("/")
 	if err != nil {
 		t.Fatalf("ListDir(/): %v", err)
@@ -133,16 +133,16 @@ func TestProcFiles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("/proc/meminfo: %v", err)
 	}
-	// 3 procs * 64 КБ = 192 КБ.
+	// 3 processes * 64 KiB = 192 KiB.
 	if !strings.Contains(string(mem), "192 kB") || !strings.Contains(string(mem), "3 procs") {
 		t.Fatalf("/proc/meminfo want 192 kB / 3 procs, got %q", mem)
 	}
 
-	// /proc только для чтения.
+	// /proc is read-only.
 	if err := v.WriteFile("/proc/x", []byte("y"), false); err == nil {
 		t.Fatal("write to /proc should fail")
 	}
-	// Удаление защищённых путей.
+	// Protected paths cannot be removed.
 	if err := v.Remove("/"); err == nil {
 		t.Fatal("remove / should fail")
 	}
@@ -160,22 +160,22 @@ func TestProtectedAndErrors(t *testing.T) {
 	if _, err := v.ReadFile("/etc"); err == nil {
 		t.Fatal("ReadFile on directory should error")
 	}
-	// Удаление непустой директории.
+	// A non-empty directory cannot be removed.
 	if err := v.Remove("/etc"); err == nil || !strings.Contains(err.Error(), "not empty") {
 		t.Fatalf("remove non-empty dir should error, got %v", err)
 	}
-	// Mkdir не рекурсивен: родитель должен существовать.
+	// Mkdir is not recursive; the parent directory must exist.
 	if err := v.Mkdir("/tmp/a/b"); err == nil {
 		t.Fatal("Mkdir with missing parent should error")
 	}
-	// Повторный Mkdir — idempotent.
+	// Repeating Mkdir is idempotent.
 	if err := v.Mkdir("/tmp/a"); err != nil {
 		t.Fatalf("Mkdir: %v", err)
 	}
 	if err := v.Mkdir("/tmp/a"); err != nil {
 		t.Fatalf("Mkdir existing should be idempotent: %v", err)
 	}
-	// Удаление пустой директории.
+	// An empty directory can be removed.
 	if err := v.Remove("/tmp/a"); err != nil {
 		t.Fatalf("Remove empty dir: %v", err)
 	}
@@ -211,11 +211,11 @@ func TestPersistenceRoundTrip(t *testing.T) {
 	if err != nil || string(b) != "cfg" {
 		t.Fatalf("reload /etc/custom want 'cfg', got %q err=%v", b, err)
 	}
-	// /proc не персистится, но регенерируется.
+	// /proc is not persisted and is regenerated on load.
 	if _, err := v2.ReadFile("/proc/cpuinfo"); err != nil {
 		t.Fatalf("/proc/cpuinfo after reload: %v", err)
 	}
-	// Системные каталоги персистятся.
+	// System directories are persisted.
 	if _, err := v2.ListDir("/home/user"); err != nil {
 		t.Fatalf("ListDir after reload: %v", err)
 	}
@@ -235,21 +235,21 @@ func TestCorruptImageRenamedAndReported(t *testing.T) {
 	if !strings.Contains(err.Error(), "corrupt disk image") {
 		t.Fatalf("error should mention corrupt image: %v", err)
 	}
-	// Оригинал переименован в .corrupt, а не затёрт.
+	// The original image is renamed to .corrupt instead of being overwritten.
 	if _, statErr := os.Stat(img); !errors.Is(statErr, fs.ErrNotExist) {
 		t.Fatalf("corrupt image should be renamed away, stat err=%v", statErr)
 	}
 	if _, statErr := os.Stat(img + ".corrupt"); statErr != nil {
 		t.Fatalf("backup .corrupt must exist: %v", statErr)
 	}
-	// Сервис при этом работает в memory-режиме.
+	// The service continues in in-memory mode.
 	if err := v.WriteFile("/tmp/keep.txt", []byte("data"), false); err != nil {
 		t.Fatalf("VFS should still work after corrupt image: %v", err)
 	}
 	if b, err := v.ReadFile("/tmp/keep.txt"); err != nil || string(b) != "data" {
 		t.Fatalf("read after corrupt load: %q err=%v", b, err)
 	}
-	// Повторное создание: .img больше нет — пустая FS без ошибки.
+	// Recreating the service without an image starts with an empty filesystem and no error.
 	v2, err := NewVFSService(img)
 	if err != nil {
 		t.Fatalf("second NewVFSService after rename should not error: %v", err)
@@ -262,7 +262,7 @@ func TestCorruptImageRenamedAndReported(t *testing.T) {
 func TestTruncatedHeaderImage(t *testing.T) {
 	dir := t.TempDir()
 	img := filepath.Join(dir, "disk.img")
-	// Валидная магия, но обрезанное тело (count=5, записей нет).
+	// Valid magic but a truncated body (count=5, no entries).
 	if err := os.WriteFile(img, append([]byte("GOOSIMG1"), 5, 0, 0, 0), 0o600); err != nil {
 		t.Fatal(err)
 	}

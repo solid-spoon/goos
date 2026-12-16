@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-// runSteps выполняет до maxSteps инструкций и возвращает накопленный вывод.
+// runSteps executes up to maxSteps instructions and returns accumulated output.
 func runSteps(c *CPU, maxSteps int) string {
 	var out strings.Builder
 	for i := 0; i < maxSteps && !c.Halted; i++ {
@@ -23,7 +23,7 @@ func runSteps(c *CPU, maxSteps int) string {
 	return out.String()
 }
 
-// u32leb собирает little-endian операнд.
+// u32leb encodes a little-endian operand.
 func u32leb(v uint32) []byte {
 	var b [4]byte
 	binary.LittleEndian.PutUint32(b[:], v)
@@ -35,12 +35,12 @@ func movImm(reg, imm uint32) []byte {
 	return append([]byte{OpMOVImm}, append(u32leb(reg), u32leb(imm)...)...)
 }
 
-// regReg — reg,reg инструкция.
+// regReg builds a register-register instruction.
 func regReg(op byte, a, b uint32) []byte {
 	return append([]byte{op}, append(u32leb(a), u32leb(b)...)...)
 }
 
-// addrIns — jmp-подобная инструкция с адресом.
+// addrIns builds a jump-like instruction with an address.
 func addrIns(op byte, addr uint32) []byte {
 	return append([]byte{op}, u32leb(addr)...)
 }
@@ -87,7 +87,7 @@ func TestFlagsSetByCMP(t *testing.T) {
 	var code []byte
 	code = append(code, movImm(0, 7)...)
 	code = append(code, movImm(1, 7)...)
-	code = append(code, regReg(OpCMP, 0, 1)...) // равны -> ZF
+	code = append(code, regReg(OpCMP, 0, 1)...) // equal, so ZF is set
 	code = append(code, OpHLT)
 	c, err := NewCPU(code)
 	if err != nil {
@@ -118,16 +118,16 @@ func TestFlagsSetByCMP(t *testing.T) {
 }
 
 func TestJEJNEJMP(t *testing.T) {
-	// Сумма 1..5 = 15: цикл с JE (выход при i==5) и JMP назад.
+	// Sum 1..5 = 15: loop with JE to exit when i==5, then JMP back.
 	var code []byte
 	code = append(code, movImm(0, 0)...) // R0 = sum
 	code = append(code, movImm(1, 1)...) // R1 = i
 	code = append(code, movImm(2, 5)...) // R2 = limit
 	loopOff := uint32(len(code))
-	code = append(code, regReg(OpADD, 0, 1)...)     // sum += i
-	code = append(code, regReg(OpCMP, 1, 2)...)     // cmp i, 5
+	code = append(code, regReg(OpADD, 0, 1)...) // sum += i
+	code = append(code, regReg(OpCMP, 1, 2)...) // cmp i, 5
 	jeOff := len(code)
-	code = append(code, addrIns(OpJE, 0)...)        // JE done (патчим ниже)
+	code = append(code, addrIns(OpJE, 0)...)        // JE done (patched below)
 	code = append(code, movImm(3, 1)...)            // R3 = 1
 	code = append(code, regReg(OpADD, 1, 3)...)     // i++
 	code = append(code, addrIns(OpJMP, loopOff)...) // JMP loop
@@ -146,14 +146,14 @@ func TestJEJNEJMP(t *testing.T) {
 }
 
 func TestJNEskipsWhenNotEqual(t *testing.T) {
-	// R0 != R1 -> JNE срабатывает, SYSCALL пропускается, вывод пустой.
+	// R0 != R1, so JNE skips SYSCALL and output remains empty.
 	var code []byte
 	code = append(code, movImm(0, 1)...)
 	code = append(code, movImm(1, 2)...)
 	code = append(code, regReg(OpCMP, 0, 1)...)
 	skip := len(code)
-	code = append(code, addrIns(OpJNE, 0)...) // патчим после HLT
-	code = append(code, syscallIns(1)...)    // пропускается
+	code = append(code, addrIns(OpJNE, 0)...) // patched after HLT
+	code = append(code, syscallIns(1)...)     // skipped
 	endOff := uint32(len(code))
 	code = append(code, OpHLT)
 	binary.LittleEndian.PutUint32(code[skip+1:], endOff)
@@ -174,7 +174,7 @@ func TestPUSHPOPStack(t *testing.T) {
 	code = append(code, append([]byte{OpPUSH}, u32leb(0)...)...) // push R0
 	code = append(code, append([]byte{OpPUSH}, u32leb(2)...)...) // push R2
 	code = append(code, append([]byte{OpPOP}, u32leb(1)...)...)  // pop -> R1 = 7
-	code = append(code, regReg(OpMOVReg, 0, 1)...)               // R0 = R1 (SYSCALL печатает R0)
+	code = append(code, regReg(OpMOVReg, 0, 1)...)               // R0 = R1 (SYSCALL prints R0)
 	code = append(code, syscallIns(1)...)
 	code = append(code, OpHLT)
 
@@ -188,12 +188,12 @@ func TestPUSHPOPStack(t *testing.T) {
 }
 
 func TestLOADSTORE(t *testing.T) {
-	// LOAD/STORE адресуют RAM напрямую: второй операнд — абсолютный адрес.
+	// LOAD/STORE address RAM directly; the second operand is an absolute address.
 	var code []byte
 	code = append(code, movImm(0, 0x12345678)...)
 	code = append(code, regReg(OpSTORE, 0, 4096)...) // RAM[4096] = R0
 	code = append(code, regReg(OpLOAD, 3, 4096)...)  // R3 = RAM[4096]
-	code = append(code, regReg(OpMOVReg, 0, 3)...)   // R0 = R3 (SYSCALL печатает R0)
+	code = append(code, regReg(OpMOVReg, 0, 3)...)   // R0 = R3 (SYSCALL prints R0)
 	code = append(code, syscallIns(1)...)
 	code = append(code, OpHLT)
 
@@ -221,7 +221,7 @@ func TestSYSCALL2Putc(t *testing.T) {
 }
 
 func TestTrapInvalidRegister(t *testing.T) {
-	// MOV R8 (невалидный регистр) — trap, а не silent no-op.
+	// MOV R8 (invalid register) traps instead of silently doing nothing.
 	code := movImm(8, 5)
 	c, err := NewCPU(code)
 	if err != nil {
@@ -236,7 +236,7 @@ func TestTrapInvalidRegister(t *testing.T) {
 func TestTrapOutOfRAM(t *testing.T) {
 	var code []byte
 	code = append(code, movImm(0, 1)...)
-	code = append(code, regReg(OpSTORE, 0, RAMSize+1024)...) // STORE за пределами RAM
+	code = append(code, regReg(OpSTORE, 0, RAMSize+1024)...) // STORE outside RAM
 	c, err := NewCPU(code)
 	if err != nil {
 		t.Fatalf("NewCPU: %v", err)
@@ -251,7 +251,7 @@ func TestTrapOutOfRAM(t *testing.T) {
 }
 
 func TestTrapIllegalOpcode(t *testing.T) {
-	c, err := NewCPU([]byte{0xFF}) // невалидный опкод
+	c, err := NewCPU([]byte{0xFF}) // invalid opcode
 	if err != nil {
 		t.Fatalf("NewCPU: %v", err)
 	}
@@ -263,7 +263,7 @@ func TestTrapIllegalOpcode(t *testing.T) {
 
 func TestTrapUnknownSyscall(t *testing.T) {
 	var code []byte
-	code = append(code, syscallIns(9)...) // неизвестный syscall
+	code = append(code, syscallIns(9)...) // unknown syscall
 	code = append(code, OpHLT)
 	c, err := NewCPU(code)
 	if err != nil {
@@ -292,15 +292,15 @@ func TestStepAfterHaltIsNoop(t *testing.T) {
 	if !c.Halted {
 		t.Fatal("CPU should be halted")
 	}
-	s, err := c.Step() // повторный Step — no-op
+	s, err := c.Step() // a repeated Step is a no-op
 	if err != nil || s != "" {
 		t.Fatalf("Step after halt must be no-op, got (%q, %v)", s, err)
 	}
 }
 
 func TestStackOverflow(t *testing.T) {
-	// Guard SP < 4 проверяем напрямую: стек растёт вниз и при циклических
-	// PUSH раньше затирает код (нулевой экран = HLT), чем достигает 0.
+	// Test the SP < 4 guard directly: the stack grows down, and a looping
+	// PUSH overwrites code (zero-filled memory is HLT) before reaching zero.
 	code := append([]byte{OpPUSH}, u32leb(0)...)
 	c, err := NewCPU(code)
 	if err != nil {
@@ -314,7 +314,7 @@ func TestStackOverflow(t *testing.T) {
 }
 
 func TestStackUnderflow(t *testing.T) {
-	// POP при SP=RAMSize (пустой стек) -> trap.
+	// POP with SP=RAMSize (empty stack) traps.
 	var code []byte
 	code = append(code, append([]byte{OpPOP}, u32leb(0)...)...)
 	c, err := NewCPU(code)

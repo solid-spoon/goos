@@ -8,8 +8,8 @@ import (
 	"time"
 )
 
-// echoModule — модуль-заглушка: отвечает на "ping" строкой "pong",
-// на "fail" — ошибкой, на "echo" — возвращает payload как строку.
+// echoModule is a stub module that replies "pong" to "ping",
+// returns an error for "fail", and echoes the payload for "echo".
 type echoModule struct{}
 
 func (echoModule) Name() string { return "echo" }
@@ -34,7 +34,7 @@ func (echoModule) Run(ctx context.Context, k *Kernel, in <-chan Message) error {
 	}
 }
 
-// silentModule получает Call и НИКОГДА не отвечает (для теста отмены ctx).
+// silentModule receives Call messages and never replies, for context cancellation tests.
 type silentModule struct{}
 
 func (silentModule) Name() string { return "silent" }
@@ -45,7 +45,7 @@ func (silentModule) Run(ctx context.Context, k *Kernel, in <-chan Message) error
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-in:
-			// молча игнорируем — ответа не будет
+			// Ignore the message without replying.
 		}
 	}
 }
@@ -92,11 +92,11 @@ func TestCastAndUnknownTarget(t *testing.T) {
 	defer cancel()
 	k.Register(ctx, echoModule{})
 
-	// Cast в существующий модуль — fire-and-forget, не ошибка.
+	// Cast to an existing module is fire-and-forget and succeeds.
 	if err := k.Cast("test", "echo", "ping", nil); err != nil {
 		t.Fatalf("Cast: %v", err)
 	}
-	// Cast в несуществующий — ошибка.
+	// Cast to a nonexistent module returns an error.
 	if err := k.Cast("test", "nosuch", "ping", nil); err == nil {
 		t.Fatal("Cast to unknown service must return error")
 	}
@@ -108,7 +108,7 @@ func TestCallContextCancel(t *testing.T) {
 	defer cancel()
 	k.Register(ctx, silentModule{})
 
-	// Модуль не отвечает; отмена ctx снимает зависший Call.
+	// The module does not reply; context cancellation unblocks Call.
 	cctx, ccancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
@@ -154,10 +154,10 @@ func TestUnsubscribeStopsDelivery(t *testing.T) {
 	ch2, unsub2 := k.Subscribe("test.topic2", 4)
 	defer unsub2()
 
-	unsub1() // ch1 отписан и закрыт
+	unsub1() // ch1 has been unsubscribed and closed
 
 	k.Publish("test.topic2", "late")
-	// Доставка живому подписчику — работает.
+	// Delivery to an active subscriber succeeds.
 	select {
 	case msg := <-ch2:
 		if s, _ := msg.Payload.(string); s != "late" {
@@ -166,14 +166,14 @@ func TestUnsubscribeStopsDelivery(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("ch2 did not receive event")
 	}
-	// Отписанный канал: ничего не доставлено (len безопасен на закрытом канале).
+	// Unsubscribed channels receive no messages; len is safe on a closed channel.
 	time.Sleep(50 * time.Millisecond)
 	if n := len(ch1); n != 0 {
 		t.Fatalf("unsubscribed channel received %d message(s)", n)
 	}
 }
 
-// panicModule паникует в Run — супервизор должен перезапустить его.
+// panicModule panics in Run; the supervisor should restart it.
 type panicModule struct{ panics atomic.Int32 }
 
 func (m *panicModule) Name() string { return "panicky" }
@@ -190,7 +190,7 @@ func TestSupervisorRestartsPanickedModule(t *testing.T) {
 	m := &panicModule{}
 	k.Register(ctx, m)
 
-	// Паника ловится супервизором, модуль перезапускается (>=2 запуска).
+	// The supervisor catches the panic and restarts the module at least once.
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		if m.panics.Load() >= 2 {
@@ -226,7 +226,7 @@ func TestPanicTopicPublished(t *testing.T) {
 }
 
 func TestReplyToNilChannelSafe(t *testing.T) {
-	// ReplyOK/ReplyErr с nil Reply (сообщение от Cast) не должны паниковать.
+	// ReplyOK and ReplyErr must not panic when Reply is nil (as with Cast messages).
 	msg := Message{Kind: MsgCast, Action: "x"}
 	ReplyOK(msg, nil)
 	ReplyErr(msg, errors.New("ignored"))

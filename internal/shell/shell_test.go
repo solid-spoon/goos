@@ -6,14 +6,14 @@ import (
 	"testing"
 	"time"
 
-	"goos/internal/asm"
-	"goos/internal/kernel"
-	"goos/internal/proc"
-	"goos/internal/tty"
-	"goos/internal/vfs"
+	"github.com/solid-spoon/goos/internal/asm"
+	"github.com/solid-spoon/goos/internal/kernel"
+	"github.com/solid-spoon/goos/internal/proc"
+	"github.com/solid-spoon/goos/internal/tty"
+	"github.com/solid-spoon/goos/internal/vfs"
 )
 
-// testEnv собирает полноценное окружение: ядро + vfs + proc модули + TTY.
+// testEnv creates a complete environment with the kernel, vfs/proc modules, and TTY.
 func testEnv(t *testing.T) (*ShellEnv, func()) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -31,7 +31,7 @@ func testEnv(t *testing.T) (*ShellEnv, func()) {
 	return sh, cancel
 }
 
-// eval выполняет строку и возвращает вывод (или текст ошибки).
+// eval executes a command line and returns its output or error text.
 func eval(t *testing.T, sh *ShellEnv, line string) string {
 	t.Helper()
 	return sh.EvalAndPrint(context.Background(), line)
@@ -53,11 +53,11 @@ func TestShellQuotesAndExpansion(t *testing.T) {
 	sh, cancel := testEnv(t)
 	defer cancel()
 
-	// Кавычки: один токен с пробелом.
+	// Quoted text with spaces remains a single token.
 	if out := eval(t, sh, `echo "a b" 'c d'`); out != "a b c d\n" {
 		t.Fatalf("quoted echo: %q", out)
 	}
-	// $VAR раскрывается из env консоли.
+	// Expand $VAR from the console environment.
 	vc := sh.TTY.ActiveConsole()
 	vc.Env["GREETING"] = "hi"
 	if out := eval(t, sh, "echo $GREETING"); out != "hi\n" {
@@ -66,7 +66,7 @@ func TestShellQuotesAndExpansion(t *testing.T) {
 	if out := eval(t, sh, "echo ${GREETING}!"); out != "hi!\n" {
 		t.Fatalf("${VAR}: %q", out)
 	}
-	// Неизвестная переменная -> пустая строка.
+	// Unknown variables expand to an empty string.
 	if out := eval(t, sh, "echo [$NOPE]"); out != "[]\n" {
 		t.Fatalf("missing var: %q", out)
 	}
@@ -76,7 +76,7 @@ func TestShellVFSViaBus(t *testing.T) {
 	sh, cancel := testEnv(t)
 	defer cancel()
 
-	// mkdir + echo с редиректом + cat — всё через шину.
+	// mkdir, redirected echo, and cat all use the message bus.
 	if out := eval(t, sh, "mkdir /home/user/sub"); out != "" {
 		t.Fatalf("mkdir: %q", out)
 	}
@@ -86,7 +86,7 @@ func TestShellVFSViaBus(t *testing.T) {
 	if out := eval(t, sh, "cat /home/user/sub/f.txt"); out != "saved-data\n" {
 		t.Fatalf("cat: %q", out)
 	}
-	// ls директории.
+	// List a directory.
 	if out := eval(t, sh, "ls /home/user/sub"); !strings.Contains(out, "f.txt") {
 		t.Fatalf("ls: %q", out)
 	}
@@ -104,7 +104,7 @@ func TestShellVFSViaBus(t *testing.T) {
 	if out := eval(t, sh, "pwd"); out != "/home/user\n" {
 		t.Fatalf("pwd after cd -: %q", out)
 	}
-	// Ошибка чтения несуществующего файла через шину.
+	// Reading a nonexistent file through the bus returns an error.
 	if out := eval(t, sh, "cat /no/such/file"); !strings.Contains(out, "error:") {
 		t.Fatalf("cat missing should error, got %q", out)
 	}
@@ -114,7 +114,7 @@ func TestShellGrepPipe(t *testing.T) {
 	sh, cancel := testEnv(t)
 	defer cancel()
 
-	// Многострочный stdin — через файл (echo не интерпретирует \n).
+	// Provide multiline stdin through a file; echo does not interpret \n.
 	if err := sh.VFS.WriteFile("/tmp/lines.txt", []byte("one\ntwo\nthree\n"), false); err != nil {
 		t.Fatalf("seed lines.txt: %v", err)
 	}
@@ -149,7 +149,7 @@ func TestShellWC(t *testing.T) {
 	if err := sh.VFS.WriteFile("/tmp/lines.txt", []byte("one\ntwo\nthree\n"), false); err != nil {
 		t.Fatalf("seed lines.txt: %v", err)
 	}
-	// "one\ntwo\nthree\n" = 14 байт, 3 строки, 3 слова.
+	// "one\ntwo\nthree\n" contains 14 bytes, 3 lines, and 3 words.
 	if out := eval(t, sh, "cat /tmp/lines.txt | wc -l"); strings.TrimSpace(out) != "3" {
 		t.Fatalf("wc -l: %q", out)
 	}
@@ -171,8 +171,8 @@ func TestShellAssembleAndRun(t *testing.T) {
 	sh, cancel := testEnv(t)
 	defer cancel()
 
-	// Пишем исходник демо-программы (сумма 1..10 = 55) через vfs (bootstrap),
-	// затем собираем командой asm (через шину) и запускаем run.
+	// Write the sample program source (sum of 1..10 = 55) to the VFS during bootstrap,
+	// then assemble it with the asm command through the bus and execute it with run.
 	if err := sh.VFS.WriteFile("/home/user/demo.asm", []byte(SampleDemoASM), false); err != nil {
 		t.Fatalf("seed demo.asm: %v", err)
 	}
@@ -180,7 +180,7 @@ func TestShellAssembleAndRun(t *testing.T) {
 	if !strings.Contains(out, "assembled") || !strings.Contains(out, "demo.bin") {
 		t.Fatalf("asm: %q", out)
 	}
-	// run: VM исполняет программу, вывод "55", процесс reap'ится через шину.
+	// run executes the program in the VM, prints "55", and reaps the process through the bus.
 	out = eval(t, sh, "run /home/user/demo.bin")
 	if !strings.Contains(out, "55") {
 		t.Fatalf("run demo.bin want 55 in output, got %q", out)
@@ -194,7 +194,7 @@ func TestShellRunTrapReportsExitCode(t *testing.T) {
 	sh, cancel := testEnv(t)
 	defer cancel()
 
-	// Программа с trap: LOAD по адресу за пределами RAM.
+	// This program traps by loading from an address outside RAM.
 	src := "MOV R0, 1\nSTORE R0, 99999999\nHLT\n"
 	bin, err := asm.Assemble(src)
 	if err != nil {
@@ -204,7 +204,7 @@ func TestShellRunTrapReportsExitCode(t *testing.T) {
 		t.Fatalf("seed trap.bin: %v", err)
 	}
 	out := eval(t, sh, "run /home/user/trap.bin")
-	// Трап: exit=1 (ExitTrap), в выводе — упоминание trap.
+	// A trap exits with code 1 (ExitTrap) and appears in the output.
 	if !strings.Contains(out, "exit=1") {
 		t.Fatalf("run trap.bin want exit=1, got %q", out)
 	}
@@ -225,13 +225,13 @@ func TestShellPsThroughBus(t *testing.T) {
 	sh, cancel := testEnv(t)
 	defer cancel()
 
-	// ps — через шину: есть заголовок и (возможно) процессы.
+	// ps uses the bus and returns a header, with zero or more processes.
 	out := eval(t, sh, "ps")
 	if !strings.Contains(out, "PID") || !strings.Contains(out, "NAME") {
 		t.Fatalf("ps header missing: %q", out)
 	}
-	// spawn через шелл невозможно напрямую, но proc-модуль жив:
-	// top тоже работает через ту же шину.
+	// The shell has no direct spawn command, but the proc module is active:
+	// top also works through the same bus.
 	if out := eval(t, sh, "top"); !strings.Contains(out, "GoOS TOP") {
 		t.Fatalf("top: %q", out)
 	}
@@ -241,14 +241,14 @@ func TestShellHistoryAndUptime(t *testing.T) {
 	sh, cancel := testEnv(t)
 	defer cancel()
 
-	// history: EvalAndPrint добавляет команды в историю консоли.
+	// EvalAndPrint adds commands to console history.
 	eval(t, sh, "pwd")
 	eval(t, sh, "echo hi")
 	out := eval(t, sh, "history")
 	if !strings.Contains(out, "pwd") || !strings.Contains(out, "echo hi") {
 		t.Fatalf("history should list previous commands, got %q", out)
 	}
-	// uptime через /proc/uptime.
+	// Read uptime from /proc/uptime.
 	if out := eval(t, sh, "uptime"); !strings.Contains(out, ".") {
 		t.Fatalf("uptime should print seconds, got %q", out)
 	}
@@ -257,7 +257,7 @@ func TestShellHistoryAndUptime(t *testing.T) {
 func TestShellReapCommand(t *testing.T) {
 	sh, cancel := testEnv(t)
 	defer cancel()
-	// reap через шину (reapall): без зомби — "reaped 0".
+	// reap uses the bus (reapall); with no zombies, it reports "reaped 0".
 	out := eval(t, sh, "reap")
 	if !strings.Contains(out, "reaped 0") {
 		t.Fatalf("reap: %q", out)
@@ -287,7 +287,7 @@ func TestShellEvalPipelineError(t *testing.T) {
 func TestShellBackgroundEcho(t *testing.T) {
 	sh, cancel := testEnv(t)
 	defer cancel()
-	// Фоновая команда — не блокирует, вывод "[bg] started".
+	// A background command returns immediately with "[bg] started".
 	out := eval(t, sh, "echo bg-test &")
 	if out != "[bg] started\n" {
 		t.Fatalf("bg echo: %q", out)
@@ -298,7 +298,7 @@ func TestShellRunTimeout(t *testing.T) {
 	sh, cancel := testEnv(t)
 	defer cancel()
 
-	// Бесконечный цикл JMP 0: run должен убить по таймауту и вернуть ошибку.
+	// The infinite JMP 0 loop must be killed on timeout and return an error.
 	bin, err := asm.Assemble("loop:\nJMP loop\n")
 	if err != nil {
 		t.Fatalf("Assemble: %v", err)

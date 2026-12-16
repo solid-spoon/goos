@@ -9,12 +9,12 @@ import (
 	"sync"
 )
 
-// ErrNotTerminal — stdin не терминал (пайп/файл/CI); raw-режим не включается.
+// ErrNotTerminal indicates that stdin is not a terminal, so raw mode is unavailable.
 var ErrNotTerminal = errors.New("stdin is not a terminal")
 
-// EnterRawMode переводит stdin в raw-режим (кроссплатформенно: Linux/BSD).
-// Возвращает сессию с Restore() для восстановления исходных настроек.
-// Если stdin — не терминал, возвращается неактивная сессия (без паники).
+// EnterRawMode switches stdin to raw mode on Linux and BSD-family systems.
+// It returns a session whose Restore method restores the original settings.
+// If stdin is not a terminal, it returns an inactive session without panicking.
 func EnterRawMode() *RawSession {
 	rs, err := enterRawTermios(os.Stdin.Fd())
 	if err != nil {
@@ -23,13 +23,13 @@ func EnterRawMode() *RawSession {
 	return rs
 }
 
-// Restore возвращает терминал в исходное состояние (безопасно при неактивной сессии).
+// Restore returns the terminal to its original state and is safe for inactive sessions.
 func (rs *RawSession) Restore() {
 	rs.restoreTermios()
 }
 
-// VConsole — виртуальная консоль: экранный буфер (всё, что видел пользователь:
-// prompt, введённые строки, вывод программ), история команд, cwd, env.
+// VConsole is a virtual console with a screen buffer containing visible output,
+// including the prompt, input, and program output, plus command history, cwd, and env.
 type VConsole struct {
 	Name    string
 	Buf     strings.Builder
@@ -38,17 +38,17 @@ type VConsole struct {
 	Env     map[string]string
 }
 
-// TTYManager — менеджер виртуальных консолей (tty1..tty3).
+// TTYManager manages the virtual consoles tty1 through tty3.
 //
-// Модель рендеринга — append-only:
-//   - WriteConsole(s) коммитит данные в экранный буфер консоли И печатает их
-//     на хосте (если консоль активна). Prompt, эхо ввода и вывод программ
-//     идут единым потоком, поэтому Buf всегда ровно повторяет экран.
-//   - Переключение консолей (Switch) и ClearConsole делают полную
-//     перерисовку (clear screen + весь Buf).
-//   - Интерактивное line-editing (backspace, стрелки) перерисовывает только
-//     текущую строку через "\r\x1b[K" + повторный вывод, не трогая Buf:
-//     строка попадает в Buf один раз — при нажатии Enter.
+// Rendering uses an append-only model:
+//   - WriteConsole(s) commits data to the console buffer and prints it
+//     to the host when the console is active. Prompts, input echo, and program output
+//     share one stream, so Buf always mirrors the screen.
+//   - Switching consoles and ClearConsole trigger a full redraw
+//     (clear the screen and render the entire buffer).
+//   - Interactive line editing (backspace and arrow keys) redraws only
+//     the current line using "\r\x1b[K" and leaves Buf untouched:
+//     the line is committed to Buf once, when Enter is pressed.
 type TTYManager struct {
 	mu       sync.Mutex
 	active   int
@@ -56,7 +56,7 @@ type TTYManager struct {
 	out      io.Writer
 }
 
-// NewTTYManager создаёт менеджер с тремя консолями.
+// NewTTYManager creates a manager with three consoles.
 func NewTTYManager(out io.Writer) *TTYManager {
 	tm := &TTYManager{out: out}
 	for i := 0; i < 3; i++ {
@@ -72,7 +72,7 @@ func NewTTYManager(out io.Writer) *TTYManager {
 	return tm
 }
 
-// Switch переключает активную консоль и полностью перерисовывает экран.
+// Switch changes the active console and redraws the screen.
 func (t *TTYManager) Switch(idx int) string {
 	if idx < 0 || idx > 2 {
 		return ""
@@ -86,21 +86,21 @@ func (t *TTYManager) Switch(idx int) string {
 	return name
 }
 
-// ActiveIndex возвращает индекс активной консоли.
+// ActiveIndex returns the active console index.
 func (t *TTYManager) ActiveIndex() int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.active
 }
 
-// ActiveConsole возвращает активную консоль.
+// ActiveConsole returns the active console.
 func (t *TTYManager) ActiveConsole() *VConsole {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.consoles[t.active]
 }
 
-// Console возвращает консоль по индексу.
+// Console returns the console at the given index.
 func (t *TTYManager) Console(idx int) *VConsole {
 	if idx < 0 || idx > 2 {
 		return nil
@@ -110,8 +110,8 @@ func (t *TTYManager) Console(idx int) *VConsole {
 	return t.consoles[idx]
 }
 
-// WriteConsole коммитит данные в экранный буфер консоли и печатает их на
-// хосте (если консоль активна). Единый поток вывода для prompt/эха/программ.
+// WriteConsole commits data to the console buffer and prints it to the host
+// when active, providing one output stream for prompts, input echo, and programs.
 func (t *TTYManager) WriteConsole(idx int, s string) {
 	if idx < 0 || idx > 2 || s == "" {
 		return
@@ -126,9 +126,9 @@ func (t *TTYManager) WriteConsole(idx int, s string) {
 	}
 }
 
-// WriteHost пишет напрямую на хост-терминал БЕЗ сохранения в буфер консоли:
-// интерактивный line-editing (эхо символов, перерисовка строки, курсор).
-// Текст строки коммитится в Buf один раз — при нажатии Enter (вызывающей стороной).
+// WriteHost writes directly to the host terminal without saving to the console buffer.
+// It is used for interactive line editing, such as echo, redraws, and cursor movement.
+// The caller commits the line to Buf once, when Enter is pressed.
 func (t *TTYManager) WriteHost(s string) {
 	if t.out == nil {
 		return
@@ -136,7 +136,7 @@ func (t *TTYManager) WriteHost(s string) {
 	fmt.Fprint(t.out, normalizeNewlines(s))
 }
 
-// ClearConsole очищает консоль (буфер + экран).
+// ClearConsole clears the console buffer and screen.
 func (t *TTYManager) ClearConsole(idx int) {
 	if idx < 0 || idx > 2 {
 		return
@@ -152,7 +152,7 @@ func (t *TTYManager) ClearConsole(idx int) {
 	}
 }
 
-// writeHost — низкоуровневая печать на хост (нормализация \n -> \r\n).
+// writeHost writes to the host and normalizes newlines from \n to \r\n.
 func (t *TTYManager) writeHost(s string) {
 	if t.out == nil {
 		return
@@ -160,7 +160,7 @@ func (t *TTYManager) writeHost(s string) {
 	fmt.Fprint(t.out, normalizeNewlines(s))
 }
 
-// renderToHost рисует полное содержимое консоли на хост-терминале.
+// renderToHost draws the full console contents on the host terminal.
 func (t *TTYManager) renderToHost(ttyName, content string) {
 	if t.out == nil {
 		return

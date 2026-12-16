@@ -1,8 +1,8 @@
-// Package vfs — виртуальная файловая система GoOS: древо узлов в памяти,
-// /proc-псевдофайлы и persistence в формат образа диска GOOSIMG1.
+// Package vfs implements the GoOS virtual filesystem: an in-memory node tree,
+// /proc pseudo-files, and persistence in the GOOSIMG1 disk-image format.
 //
-// Повреждённый образ НИКОГДА не затирается молча: при ошибке загрузки
-// оригинал сохраняется как <img>.corrupt и возвращается ошибка.
+// A corrupt image is never silently overwritten: on a load error,
+// the original is preserved as <img>.corrupt and the error is returned.
 package vfs
 
 import (
@@ -20,17 +20,17 @@ import (
 	"sync"
 	"time"
 
-	"goos/internal/kernel"
+	"github.com/solid-spoon/goos/internal/kernel"
 )
 
-// RAMKB — размер RAM на процесс в килобайтах (дублирует vm.RAMSize/1024,
-// чтобы vfs не зависел от пакета vm и не было циклических импортов).
+// RAMKB is the per-process RAM size in KiB. It mirrors vm.RAMSize/1024
+// to avoid importing vm and creating an import cycle.
 const RAMKB = vmRAMKB
 
-// vmRAMKB — 64 КБ на процесс, соответствует vm.RAMSize.
+// vmRAMKB is 64 KiB per process, matching vm.RAMSize.
 const vmRAMKB = 64
 
-// VNode — узел дерева VFS (файл или директория).
+// VNode is a node in the VFS tree (a file or directory).
 type VNode struct {
 	Name     string
 	IsDir    bool
@@ -40,28 +40,28 @@ type VNode struct {
 	Children map[string]*VNode
 }
 
-// ProcSource — источник данных для /proc (реестр процессов).
+// ProcSource provides process data for /proc.
 type ProcSource interface {
 	ProcCount() int
 }
 
-// VFSService — файловая система с optional persistence в disk.img.
+// VFSService is a filesystem with optional persistence to disk.img.
 type VFSService struct {
 	mu        sync.RWMutex
 	root      *VNode
 	imgPath   string
 	bootTime  time.Time
-	loadErr   error // ошибка загрузки образа при старте (nil — ОК)
+	loadErr   error // image load error from startup, if any
 	loadErrMu sync.RWMutex
 
 	procSrcMu sync.RWMutex
 	procSrc   ProcSource
 }
 
-// NewVFSService создаёт FS и пытается загрузить образ imgPath.
-// Если образ повреждён — он переименовывается в <img>.corrupt,
-// ошибка возвращается вызывающей стороне (которая решает, стартовать
-// ли с пустой FS), но исходный образ гарантированно сохранён.
+// NewVFSService creates a filesystem and attempts to load the image at imgPath.
+// If the image is corrupt, it is renamed to <img>.corrupt.
+// The error is returned to the caller, which decides whether to start
+// with an empty filesystem; the original image remains preserved.
 func NewVFSService(imgPath string) (*VFSService, error) {
 	v := NewEmpty()
 	v.imgPath = imgPath
@@ -72,13 +72,13 @@ func NewVFSService(imgPath string) (*VFSService, error) {
 			v.setLoadErr(fmt.Errorf("corrupt disk image (backed up to %s): %w", backup, err))
 		}
 	} else if !errors.Is(statErr, fs.ErrNotExist) {
-		// Доступ к образу есть, но stat не удался (права и т.п.) — не молчим.
+		// Report stat failures other than a missing image, such as permission errors.
 		v.setLoadErr(fmt.Errorf("disk image stat failed: %w", statErr))
 	}
 	return v, v.LoadError()
 }
 
-// NewEmpty создаёт инициализированную in-memory FS без образа.
+// NewEmpty creates an initialized in-memory filesystem without an image.
 func NewEmpty() *VFSService {
 	now := time.Now()
 	root := &VNode{Name: "/", IsDir: true, Mode: "drwxr-xr-x", ModTime: now, Children: make(map[string]*VNode)}
@@ -93,21 +93,21 @@ func (v *VFSService) setLoadErr(err error) {
 	v.loadErr = err
 }
 
-// LoadError возвращает ошибку загрузки образа при старте (nil, если ОК).
+// LoadError returns the startup image-load error, or nil if loading succeeded.
 func (v *VFSService) LoadError() error {
 	v.loadErrMu.RLock()
 	defer v.loadErrMu.RUnlock()
 	return v.loadErr
 }
 
-// SetBootTime задаёт время загрузки для /proc/uptime.
+// SetBootTime sets the boot time reported by /proc/uptime.
 func (v *VFSService) SetBootTime(t time.Time) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.bootTime = t
 }
 
-// SetProcSource подключает источник данных процессов для /proc/meminfo.
+// SetProcSource sets the process data source for /proc/meminfo.
 func (v *VFSService) SetProcSource(ps ProcSource) {
 	v.procSrcMu.Lock()
 	defer v.procSrcMu.Unlock()
@@ -122,9 +122,9 @@ func (v *VFSService) initTree(now time.Time) {
 	_ = v.writeFileLocked("/etc/hostname", []byte("goos-box\n"), "-rw-r--r--", now)
 }
 
-// InitSamplePrograms размещает демо-исходник и собранный бинарник.
-// Вызывается из main после сборки (asm подмешивается снаружи,
-// чтобы vfs не зависел от пакета asm).
+// InitSamplePrograms places the sample source and assembled binary in the VFS.
+// Called from main after assembly; the assembler is passed in externally
+// so vfs does not depend on the asm package.
 func (v *VFSService) InitSamplePrograms(sampleASM string, sumBin []byte) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -243,7 +243,7 @@ func (v *VFSService) readProcLocked(p string) ([]byte, bool) {
 	}
 }
 
-// ReadFile читает файл (или /proc-файл).
+// ReadFile reads a file or /proc pseudo-file.
 func (v *VFSService) ReadFile(p string) ([]byte, error) {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
@@ -261,7 +261,7 @@ func (v *VFSService) ReadFile(p string) ([]byte, error) {
 	return append([]byte(nil), n.Data...), nil
 }
 
-// WriteFile записывает файл (appendMode — дописать в конец).
+// WriteFile writes a file, optionally appending to it.
 func (v *VFSService) WriteFile(p string, data []byte, appendMode bool) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -276,14 +276,14 @@ func (v *VFSService) WriteFile(p string, data []byte, appendMode bool) error {
 	return v.writeFileLocked(p, data, "-rw-r--r--", now)
 }
 
-// Mkdir создаёт директорию.
+// Mkdir creates a directory.
 func (v *VFSService) Mkdir(p string) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	return v.mkdirLocked(p, "drwxr-xr-x", time.Now())
 }
 
-// Remove удаляет файл или пустую директорию.
+// Remove deletes a file or empty directory.
 func (v *VFSService) Remove(p string) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -307,7 +307,7 @@ func (v *VFSService) Remove(p string) error {
 	return nil
 }
 
-// ListDir возвращает содержимое директории (или запись для файла).
+// ListDir returns directory contents or a single entry for a file.
 func (v *VFSService) ListDir(p string) ([]string, error) {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
@@ -341,7 +341,7 @@ func (v *VFSService) ListDir(p string) ([]string, error) {
 }
 
 // ---------------------------------------------------------------------------
-// Образ диска: магик + uint32 число записей, затем
+// Disk image format: magic, uint32 entry count, then
 // [pathLen u32][path][flags u8][modeLen u32][mode][dataLen u32][data].
 // ---------------------------------------------------------------------------
 
@@ -380,7 +380,7 @@ func (v *VFSService) collectEntriesLocked(n *VNode, curPath string, out *[]diskE
 	}
 }
 
-// SaveImage сохраняет FS в образ диска.
+// SaveImage writes the filesystem to the disk image.
 func (v *VFSService) SaveImage() error {
 	v.mu.RLock()
 	var entries []diskEntry
@@ -465,10 +465,10 @@ func (v *VFSService) loadImageLocked() error {
 	return nil
 }
 
-// Name реализует kernel.Module.
+// Name implements kernel.Module.
 func (v *VFSService) Name() string { return "vfs" }
 
-// Run — цикл обработки сообщений модуля VFS (реализация kernel.Module).
+// Run processes messages for the VFS module and implements kernel.Module.
 func (v *VFSService) Run(ctx context.Context, k *kernel.Kernel, in <-chan kernel.Message) error {
 	for {
 		select {

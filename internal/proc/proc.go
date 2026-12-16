@@ -1,5 +1,5 @@
-// Package proc — менеджер процессов и планировщик GoOS: таблица PCB,
-// квантовая Round-Robin планировка, reap завершённых процессов, коды возврата.
+// Package proc manages GoOS processes and scheduling: the PCB table,
+// round-robin scheduling, process reaping, and exit codes.
 package proc
 
 import (
@@ -10,11 +10,11 @@ import (
 	"sync"
 	"time"
 
-	"goos/internal/kernel"
-	"goos/internal/vm"
+	"github.com/solid-spoon/goos/internal/kernel"
+	"github.com/solid-spoon/goos/internal/vm"
 )
 
-// ProcState — состояние процесса.
+// ProcState is a process state.
 type ProcState string
 
 const (
@@ -23,24 +23,24 @@ const (
 	StateZombie  ProcState = "ZOMBIE"
 )
 
-// QuantumTicks — длина кванта планировщика в инструкциях VM.
+// QuantumTicks is the scheduler quantum in VM instructions.
 const QuantumTicks = 100
 
-// MaxProcs — лимит записей в таблице процессов (включая зомби).
+// MaxProcs is the process table limit, including zombies.
 const MaxProcs = 256
 
-// ZombieGrace — как долго зомби хранится после выхода (чтобы родитель успел
-// прочитать вывод и код), прежде чем демон GC его reap'ит.
+// ZombieGrace is how long an exited process remains available for its parent to
+// collect its output and exit code before the cleanup worker reaps it.
 const ZombieGrace = 2 * time.Second
 
-// Коды возврата процессов.
+// Process exit codes.
 const (
 	ExitOK   = 0
 	ExitTrap = 1
 	ExitKill = 2
 )
 
-// PCB — блок управления процессом.
+// PCB is a process control block.
 type PCB struct {
 	PID      int
 	PPID     int
@@ -49,13 +49,13 @@ type PCB struct {
 	State    ProcState
 	CPUTime  time.Duration
 	Ticks    uint64
-	Exit     int       // код возврата; -1 — ещё не завершён
-	ExitedAt time.Time // момент перехода в ZOMBIE (для grace-reap)
+	Exit     int       // exit code; -1 while the process is running
+	ExitedAt time.Time // time the process entered the ZOMBIE state
 	cpu      *vm.CPU
 	outBuf   *strings.Builder
 }
 
-// ProcInfo — снимок процесса для ps/top.
+// ProcInfo is a process snapshot for ps and top.
 type ProcInfo struct {
 	PID     int
 	PPID    int
@@ -68,7 +68,7 @@ type ProcInfo struct {
 	Exit    int
 }
 
-// ProcService — таблица процессов + планировщик.
+// ProcService contains the process table and scheduler.
 type ProcService struct {
 	mu      sync.Mutex
 	nextPID int
@@ -76,7 +76,7 @@ type ProcService struct {
 	kernel  *kernel.Kernel
 }
 
-// NewProcService создаёт пустой менеджер процессов.
+// NewProcService creates an empty process manager.
 func NewProcService() *ProcService {
 	return &ProcService{
 		nextPID: 1,
@@ -84,14 +84,14 @@ func NewProcService() *ProcService {
 	}
 }
 
-// ProcCount — число процессов в таблице (для /proc/meminfo).
+// ProcCount returns the number of entries in the process table for /proc/meminfo.
 func (p *ProcService) ProcCount() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return len(p.procs)
 }
 
-// Spawn создаёт процесс из машинного кода.
+// Spawn creates a process from machine code.
 func (p *ProcService) Spawn(ppid int, name, ttyName string, code []byte) (int, error) {
 	cpu, err := vm.NewCPU(code)
 	if err != nil {
@@ -123,7 +123,7 @@ func (p *ProcService) Spawn(ppid int, name, ttyName string, code []byte) (int, e
 	return pid, nil
 }
 
-// Kill завершает процесс (KILL): код ExitKill, переход в ZOMBIE (reap позже).
+// Kill terminates a process with ExitKill and moves it to ZOMBIE until it is reaped.
 func (p *ProcService) Kill(pid int) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -143,7 +143,7 @@ func (p *ProcService) Kill(pid int) error {
 	return nil
 }
 
-// Snapshot — копия таблицы процессов, отсортированная по PID.
+// Snapshot returns a copy of the process table sorted by PID.
 func (p *ProcService) Snapshot() []ProcInfo {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -165,7 +165,7 @@ func (p *ProcService) Snapshot() []ProcInfo {
 	return out
 }
 
-// GetOutput возвращает вывод процесса и признак завершения (ZOMBIE).
+// GetOutput returns process output and whether the process has exited.
 func (p *ProcService) GetOutput(pid int) (string, bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -176,7 +176,7 @@ func (p *ProcService) GetOutput(pid int) (string, bool, error) {
 	return pcb.outBuf.String(), pcb.State == StateZombie, nil
 }
 
-// ExitCode возвращает код завершения (-1, если процесс ещё работает).
+// ExitCode returns the exit code, or -1 while the process is running.
 func (p *ProcService) ExitCode(pid int) (int, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -190,8 +190,8 @@ func (p *ProcService) ExitCode(pid int) (int, error) {
 	return pcb.Exit, nil
 }
 
-// Reap удаляет завершённый (ZOMBIE) процесс из таблицы (аналог wait),
-// возвращает код возврата процесса.
+// Reap removes an exited (ZOMBIE) process from the table, like wait,
+// and returns its exit code.
 func (p *ProcService) Reap(pid int) (int, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -207,7 +207,7 @@ func (p *ProcService) Reap(pid int) (int, error) {
 	return code, nil
 }
 
-// ReapAll немедленно удаляет все зомби (команда `reap`, тесты).
+// ReapAll immediately removes all zombies; used by the `reap` command and tests.
 func (p *ProcService) ReapAll() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -221,7 +221,7 @@ func (p *ProcService) ReapAll() int {
 	return n
 }
 
-// ReapStale удаляет зомби, пролежавшие дольше grace (GC-демон).
+// ReapStale removes zombies that have exceeded the grace period.
 func (p *ProcService) ReapStale(grace time.Duration) int {
 	cutoff := time.Now().Add(-grace)
 	p.mu.Lock()
@@ -236,9 +236,9 @@ func (p *ProcService) ReapStale(grace time.Duration) int {
 	return n
 }
 
-// scheduleQuantum выполняет один квант (до QuantumTicks инструкций)
-// для следующего READY-процесса (Round-Robin по возрастанию PID).
-// Завершённые процессы (HLT/trap) переходят в ZOMBIE с кодом возврата.
+// scheduleQuantum executes one quantum (up to QuantumTicks instructions)
+// for the next READY process, using round-robin order by PID.
+// Processes that halt or trap become ZOMBIEs with an exit code.
 func (p *ProcService) scheduleQuantum() {
 	p.mu.Lock()
 	var chosen *PCB
@@ -307,20 +307,20 @@ func (p *ProcService) scheduleQuantum() {
 	}
 }
 
-// Name реализует kernel.Module.
+// Name implements kernel.Module.
 func (p *ProcService) Name() string { return "proc" }
 
-// SetKernel подключает ядро для публикации событий (вызывается при Register).
+// SetKernel attaches the kernel for event publishing; called by Register.
 func (p *ProcService) SetKernel(k *kernel.Kernel) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.kernel = k
 }
 
-// Run — цикл обработки сообщений модуля proc: тик планировщика 10 мс +
-// действия spawn/kill/ps/output/exit/reap. Блокирующих wait-действий нет
-// намеренно: ожидание реализовано polling'ом на стороне вызывающего,
-// чтобы не останавливать цикл модуля и планировщик.
+// Run processes proc-module messages alongside a 10 ms scheduler tick.
+// It handles spawn/kill/ps/output/exit/reap actions and deliberately has no
+// blocking wait actions; callers poll for completion instead,
+// so the module loop and scheduler continue to make progress.
 func (p *ProcService) Run(ctx context.Context, k *kernel.Kernel, in <-chan kernel.Message) error {
 	p.SetKernel(k)
 

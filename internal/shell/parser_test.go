@@ -65,7 +65,7 @@ func TestParseQuotedArgs(t *testing.T) {
 }
 
 func TestParseQuoteEscapes(t *testing.T) {
-	// В двойных кавычках \" экранирует кавычку.
+	// Inside double quotes, \" escapes a quote.
 	pl, err := ParsePipeline(`echo "a\"b"`)
 	if err != nil {
 		t.Fatalf("ParsePipeline: %v", err)
@@ -73,7 +73,7 @@ func TestParseQuoteEscapes(t *testing.T) {
 	if args := pl.Stages[0].Args; !reflect.DeepEqual(args, []string{`a"b`}) {
 		t.Fatalf("double-quote escape want [a\"b], got %v", args)
 	}
-	// В одинарных кавычках всё литерально (как в POSIX sh).
+	// Single-quoted text is literal, as in POSIX sh.
 	pl, err = ParsePipeline(`echo 'a\b'`)
 	if err != nil {
 		t.Fatalf("ParsePipeline: %v", err)
@@ -93,7 +93,7 @@ func TestParseUnclosedQuote(t *testing.T) {
 }
 
 func TestParsePipeInsideQuotes(t *testing.T) {
-	// Пайп внутри кавычек — не разделитель стадий.
+	// A pipe inside quotes does not separate pipeline stages.
 	pl, err := ParsePipeline(`echo "a | b"`)
 	if err != nil {
 		t.Fatalf("ParsePipeline: %v", err)
@@ -153,14 +153,14 @@ func TestParseBackground(t *testing.T) {
 		t.Fatalf("Name want run, got %q", pl.Stages[0].Name)
 	}
 
-	// Только & — пустая команда.
+	// A lone & is an empty command.
 	if _, err := ParsePipeline("&"); err != ErrEmptyCommand {
 		t.Fatalf("'&' want ErrEmptyCommand, got %v", err)
 	}
 }
 
 func TestParseDollarUntouched(t *testing.T) {
-	// Парсер не раскрывает $VAR — это делает шелл (expandVars).
+	// The parser leaves $VAR unchanged; the shell expands it with expandVars.
 	pl, err := ParsePipeline("cat $PATH/x")
 	if err != nil {
 		t.Fatalf("ParsePipeline: %v", err)
@@ -182,12 +182,12 @@ func TestExpandVars(t *testing.T) {
 		{"x$FOO", "xbar"},
 		{"$FOO$NUM", "bar42"},
 		{"${NUM}-end", "42-end"},
-		{"$MISSING", ""},         // неизвестная -> ""
-		{"\\$FOO", "$FOO"},       // экранированный доллар
-		{"price: $5", "price: "}, // $5 — имя переменной "5" (неизвестная -> "")
+		{"$MISSING", ""},         // unknown variable becomes empty
+		{"\\$FOO", "$FOO"},       // escaped dollar sign
+		{"price: $5", "price: "}, // $5 is treated as variable name "5", which is unknown
 		{"plain", "plain"},
-		{"a$b$c", "a"},    // однобуквенные имена валидны; неизвестные -> ""
-		{"$FOO-", "bar-"}, // дефис ограничивает имя
+		{"a$b$c", "a"},    // one-character names are valid; unknown variables become empty
+		{"$FOO-", "bar-"}, // a hyphen terminates the variable name
 	}
 	for _, tc := range cases {
 		if got := expandVars(tc.in, env); got != tc.want {
@@ -198,7 +198,7 @@ func TestExpandVars(t *testing.T) {
 
 func TestExpandVarsUnclosedBrace(t *testing.T) {
 	env := map[string]string{}
-	// Незакрытая фигурная скобка — остаётся как есть (не паникует).
+	// An unclosed brace is preserved and does not panic.
 	if got := expandVars("${FOO", env); got != "${FOO" {
 		t.Fatalf("unclosed brace want literal, got %q", got)
 	}
@@ -228,22 +228,22 @@ func TestRunGrep(t *testing.T) {
 	if err != nil || out != "alpha\n" {
 		t.Fatalf("grep alpha: %q err=%v", out, err)
 	}
-	// Инверсия.
+	// Invert the match.
 	out, err = runGrep([]string{"-v", "alpha"}, in)
 	if err != nil || out != "beta\ngamma\n" {
 		t.Fatalf("grep -v alpha: %q err=%v", out, err)
 	}
-	// Без совпадений — пусто.
+	// No matches produce empty output.
 	out, err = runGrep([]string{"zzz"}, in)
 	if err != nil || out != "" {
 		t.Fatalf("grep zzz: %q err=%v", out, err)
 	}
-	// Ошибки использования.
+	// Invalid usage returns an error.
 	if _, err := runGrep(nil, in); err == nil {
-		t.Fatal("grep без аргументов должен ошибаться")
+		t.Fatal("grep without arguments should fail")
 	}
 	if _, err := runGrep([]string{"-v"}, in); err == nil {
-		t.Fatal("grep -v без паттерна должен ошибаться")
+		t.Fatal("grep -v without a pattern should fail")
 	}
 }
 
@@ -253,7 +253,7 @@ func TestRunWC(t *testing.T) {
 		args []string
 		want string
 	}{
-		{nil, "2 3 14\n"},  // lines words bytes (14 байт включая \n)
+		{nil, "2 3 14\n"}, // lines, words, bytes (14 bytes including \n)
 		{[]string{"-l"}, "2\n"},
 		{[]string{"-w"}, "3\n"},
 		{[]string{"-c"}, "14\n"},
@@ -267,17 +267,17 @@ func TestRunWC(t *testing.T) {
 			t.Errorf("wc %v = %q, want %q", tc.args, out, tc.want)
 		}
 	}
-	// Ошибки.
+	// Invalid input returns an error.
 	if _, err := runWC([]string{"-x"}, in); err == nil {
 		t.Fatal("wc -x should error")
 	}
 	if _, err := runWC([]string{"-l", "-w"}, in); err == nil {
-		t.Fatal("wc с двумя флагами должен ошибаться")
+		t.Fatal("wc with two flags should fail")
 	}
 }
 
 func TestSplitLinesDropsTrailingEmpty(t *testing.T) {
-	// splitLines ведёт себя как wc -l: финальный \n не порождает пустую строку.
+	// splitLines matches wc -l: a trailing \n does not create an empty line.
 	if got := splitLines("a\nb\n"); len(got) != 2 {
 		t.Fatalf("splitLines want 2, got %d (%v)", len(got), got)
 	}
@@ -285,6 +285,6 @@ func TestSplitLinesDropsTrailingEmpty(t *testing.T) {
 		t.Fatalf("splitLines('') want 0, got %d", len(got))
 	}
 	if got := splitLines("no-nl"); len(got) != 1 {
-		t.Fatalf("splitLines без \\n want 1, got %d", len(got))
+		t.Fatalf("splitLines without \\n: want 1, got %d", len(got))
 	}
 }

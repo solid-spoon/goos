@@ -1,8 +1,8 @@
-// Command goos — точка входа микро-ОС GoOS.
+// Command goos is the entry point for the GoOS microkernel simulator.
 //
-// Собирает систему: микроядро (шина сообщений), модули vfs/proc,
-// виртуальные терминалы и пользовательский шелл. Всё межмодульное
-// взаимодействие идёт через Call/Cast/Subscribe kernel.
+// It assembles the system from the microkernel message bus, vfs/proc modules,
+// virtual terminals, and the user shell. All inter-module communication
+// uses the kernel Call, Cast, and Subscribe APIs.
 package main
 
 import (
@@ -14,12 +14,12 @@ import (
 	"syscall"
 	"time"
 
-	"goos/internal/asm"
-	"goos/internal/kernel"
-	"goos/internal/proc"
-	"goos/internal/shell"
-	"goos/internal/tty"
-	"goos/internal/vfs"
+	"github.com/solid-spoon/goos/internal/asm"
+	"github.com/solid-spoon/goos/internal/kernel"
+	"github.com/solid-spoon/goos/internal/proc"
+	"github.com/solid-spoon/goos/internal/shell"
+	"github.com/solid-spoon/goos/internal/tty"
+	"github.com/solid-spoon/goos/internal/vfs"
 )
 
 var bootTime = time.Now()
@@ -40,21 +40,21 @@ func main() {
 
 	ttyMgr := tty.NewTTYManager(os.Stdout)
 
-	// Регистрация модулей под супервизором ядра.
+	// Register modules with the kernel supervisor.
 	k.Register(ctx, vfsSvc)
 	k.Register(ctx, procSvc)
 
-	// Повреждённый диск не затирается: предупреждаем и работаем в memory.
+	// Preserve a corrupt disk image, report the error, and continue in memory.
 	if loadErr != nil {
 		fmt.Fprintf(os.Stderr, "goos: warning: %v\n", loadErr)
 	}
 
-	// Демо-контент VFS (исходник + собранный бинарник).
+	// Add the sample source and assembled binary to the VFS.
 	if bin, err := asm.Assemble(shell.SampleDemoASM); err == nil {
 		vfsSvc.InitSamplePrograms(shell.SampleDemoASM, bin)
 	}
 
-	// Стартовый фоновый демон-счётчик через шину (Call — нужен PID/результат).
+	// Start the background counter process through the bus; Call returns its PID.
 	if bin, err := asm.Assemble("MOV R0, 42\nSYSCALL 1\nHLT\n"); err == nil {
 		if dec, err := asm.DecodeBinary(bin); err == nil {
 			_, _ = k.Call(ctx, "kernel", "proc", "spawn", map[string]any{
@@ -63,8 +63,8 @@ func main() {
 		}
 	}
 
-	// Демон-сборщик зомби: reap'ит зомби старше grace (чтобы родитель успел
-	// прочитать вывод), не давая таблице расти бесконечно.
+	// Reap stale zombies after the grace period, allowing parents time to
+	// collect process output while keeping the process table bounded.
 	go func() {
 		t := time.NewTicker(500 * time.Millisecond)
 		defer t.Stop()
@@ -78,8 +78,8 @@ func main() {
 		}
 	}()
 
-	// Подписка на системные события: kernel.panic логируется на stderr,
-	// proc.exit — живёт в шине (демонстрация рабочего pub/sub).
+	// Subscribe to system events: log kernel.panic to stderr,
+	// and keep proc.exit on the bus to demonstrate pub/sub.
 	if ch, unsub := k.Subscribe(kernel.TopicKernelPanic, 4); ch != nil {
 		defer unsub()
 		go func() {
@@ -110,7 +110,7 @@ func main() {
 
 	shell.RunREPL(ctx, repl, bufio.NewReader(os.Stdin))
 
-	// Graceful shutdown: сохраняем диск, восстанавливаем терминал, ждём модули.
+	// Gracefully save the disk, restore the terminal, and wait for modules.
 	_ = vfsSvc.SaveImage()
 	raw.Restore()
 	stop()

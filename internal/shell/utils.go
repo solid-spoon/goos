@@ -6,8 +6,8 @@ import (
 	"strings"
 )
 
-// expandVars раскрывает $VAR и ${VAR} в строке по env; неизвестные -> "".
-// `\$` экранирует доллар (остаётся литеральным `$`).
+// expandVars substitutes $VAR and ${VAR} from env; unknown variables become empty.
+// `\$` escapes the dollar sign, leaving a literal `$`.
 func expandVars(tok string, env map[string]string) string {
 	var b strings.Builder
 	for i := 0; i < len(tok); i++ {
@@ -21,7 +21,7 @@ func expandVars(tok string, env map[string]string) string {
 			b.WriteByte(c)
 			continue
 		}
-		// $VAR или ${VAR}
+		// $VAR or ${VAR}
 		i++
 		if i >= len(tok) {
 			b.WriteByte('$')
@@ -56,7 +56,7 @@ func isVarChar(c byte) bool {
 	return c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
-// resolvePath собирает абсолютный путь VFS относительно cwd.
+// resolvePath builds an absolute VFS path relative to cwd.
 func resolvePath(cwd, target string) string {
 	if target == "" {
 		return cwd
@@ -68,14 +68,14 @@ func resolvePath(cwd, target string) string {
 }
 
 func cleanVPath(p string) string {
-	// Чистая нормализация без импорта path (чтобы парсер был тестируем без VFS).
+	// Normalize paths locally to keep this helper testable without the VFS.
 	if p == "" {
 		return "/"
 	}
 	if !strings.HasPrefix(p, "/") {
 		p = "/" + p
 	}
-	// убираем повторяющиеся слэши
+	// Collapse repeated slashes.
 	var b strings.Builder
 	for i := 0; i < len(p); i++ {
 		if p[i] == '/' && i > 0 && p[i-1] == '/' {
@@ -84,7 +84,7 @@ func cleanVPath(p string) string {
 		b.WriteByte(p[i])
 	}
 	p = b.String()
-	// обрабатываем . и ..
+	// Resolve `.` and `..` components.
 	parts := strings.Split(strings.TrimPrefix(p, "/"), "/")
 	var stack []string
 	for _, part := range parts {
@@ -103,11 +103,11 @@ func cleanVPath(p string) string {
 }
 
 // ---------------------------------------------------------------------------
-// Пайп-утилиты userland (работают поверх stdin/stdout строк).
+// Userland pipeline utilities that operate on stdin/stdout strings.
 // ---------------------------------------------------------------------------
 
-// runGrep фильтрует строки input, содержащие pattern.
-// Флаг -v — инверсия.
+// runGrep filters input lines that contain pattern.
+// The -v flag inverts the match.
 func runGrep(args []string, stdin string) (string, error) {
 	if len(args) < 1 {
 		return "", errors.New("grep: usage grep [-v] <pattern>")
@@ -131,8 +131,8 @@ func runGrep(args []string, stdin string) (string, error) {
 	return out.String(), nil
 }
 
-// runWC считает строки/слова/байты stdin.
-// Флаги: -l (строки), -w (слова), -c (байты); без флагов — все три.
+// runWC counts lines, words, and bytes from stdin.
+// Flags: -l (lines), -w (words), -c (bytes); without flags, report all three.
 func runWC(args []string, stdin string) (string, error) {
 	mode := "all"
 	if len(args) > 1 {
@@ -169,8 +169,8 @@ func runWC(args []string, stdin string) (string, error) {
 	}
 }
 
-// splitLines разбивает текст на строки, отбрасывая последний пустой элемент
-// после финального \n (как awk/wc -l).
+// splitLines splits text into lines, discarding the final empty element
+// after a trailing \n, matching awk and wc -l.
 func splitLines(s string) []string {
 	if s == "" {
 		return nil

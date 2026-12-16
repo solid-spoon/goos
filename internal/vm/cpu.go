@@ -1,8 +1,8 @@
-// Package vm реализует виртуальную машину GoOS: 8 регистров R0..R7,
-// 64 КБ RAM на процесс, стек, флаги ZF/CF, набор из 17 опкодов и SYSCALL.
+// Package vm implements the GoOS virtual machine with 8 registers (R0..R7),
+// 64 KiB of RAM per process, a stack, ZF/CF flags, 17 opcodes, and SYSCALL.
 //
-// Шаговая модель (Step) позволяет планировщику нарезать выполнение квантами
-// и эмулировать вытесняющую многозадачность.
+// The Step execution model lets the scheduler divide execution into quanta
+// and emulate preemptive multitasking.
 package vm
 
 import (
@@ -12,19 +12,19 @@ import (
 )
 
 const (
-	// RAMSize — объём памяти процесса (64 КБ).
+	// RAMSize is the amount of memory available to each process (64 KiB).
 	RAMSize = 64 * 1024
-	// NumRegs — количество регистров общего назначения.
+	// NumRegs is the number of general-purpose registers.
 	NumRegs = 8
 )
 
-// Флаги процессора.
+// Processor flags.
 const (
-	FlagZF uint8 = 1 << 0 // результат сравнения равен
-	FlagCF uint8 = 1 << 1 // первый операнд меньше второго
+	FlagZF uint8 = 1 << 0 // Set when a comparison is equal
+	FlagCF uint8 = 1 << 1 // Set when the first operand is less than the second
 )
 
-// Опкоды байт-кода (1 байт опкод + опциональные 32-битные операнды).
+// Bytecode opcodes (one opcode byte followed by optional 32-bit operands).
 const (
 	OpHLT     byte = 0x00
 	OpMOVReg  byte = 0x01 // reg, reg
@@ -43,10 +43,10 @@ const (
 	OpSYSCALL byte = 0x40 // imm32 (1=print R0 as int, 2=putc R0)
 )
 
-// ErrIllegalOpcode — невалидный опкод.
+// ErrIllegalOpcode indicates an invalid opcode.
 var ErrIllegalOpcode = errors.New("illegal opcode")
 
-// CPU — виртуальный процессор GoOS.
+// CPU is a GoOS virtual processor.
 type CPU struct {
 	R      [NumRegs]int32
 	IP     uint32
@@ -56,7 +56,7 @@ type CPU struct {
 	RAM    []byte
 }
 
-// NewCPU создаёт CPU с программой, загруженной в начало RAM.
+// NewCPU creates a CPU with the program loaded at the start of RAM.
 func NewCPU(code []byte) (*CPU, error) {
 	if len(code) > RAMSize-256 {
 		return nil, fmt.Errorf("binary too large: %d bytes", len(code))
@@ -88,7 +88,7 @@ func (c *CPU) setZFCmp(a, b int32) {
 	}
 }
 
-// checkReg возвращает ошибку для невалидного номера регистра.
+// checkReg returns an error for an invalid register index.
 func checkReg(reg uint32) error {
 	if reg >= NumRegs {
 		return fmt.Errorf("trap: invalid register R%d", reg)
@@ -96,8 +96,8 @@ func checkReg(reg uint32) error {
 	return nil
 }
 
-// Step выполняет одну инструкцию и возвращает вывод SYSCALL (если был) или ошибку.
-// Невалидные регистры и адреса вне RAM приводят к trap (ошибке), а не к молчаливому no-op.
+// Step executes one instruction and returns any SYSCALL output or an error.
+// Invalid registers and out-of-range RAM addresses cause a trap instead of being ignored.
 func (c *CPU) Step() (string, error) {
 	if c.Halted {
 		return "", nil

@@ -16,7 +16,7 @@ func TestWriteConsoleAppendsAndHosts(t *testing.T) {
 	if got := tm.consoles[0].Buf.String(); got != "hello world" {
 		t.Fatalf("Buf want 'hello world', got %q", got)
 	}
-	// Активная консоль (tty1, индекс 0) зеркалится на хост.
+	// The active console (tty1, index 0) is mirrored to the host.
 	if !strings.Contains(host.String(), "hello world") {
 		t.Fatalf("host should receive console output, got %q", host.String())
 	}
@@ -26,7 +26,7 @@ func TestWriteConsoleInactiveNotHosted(t *testing.T) {
 	var host bytes.Buffer
 	tm := NewTTYManager(&host)
 
-	tm.Switch(1) // tty2 активна
+	tm.Switch(1) // tty2 is active.
 	tm.WriteConsole(0, "hidden")
 	if strings.Contains(host.String(), "hidden") {
 		t.Fatalf("inactive console must not print to host, got %q", host.String())
@@ -56,7 +56,7 @@ func TestSwitchRepaints(t *testing.T) {
 
 	host.Reset()
 	tm.Switch(1)
-	// Полная перерисовка: clear-screen + имя + весь Buf консоли.
+	// Full redraw: clear the screen, then render the console name and entire buffer.
 	if !strings.Contains(host.String(), "tty2-content") {
 		t.Fatalf("Switch should repaint console buffer to host, got %q", host.String())
 	}
@@ -86,8 +86,8 @@ func TestClearConsole(t *testing.T) {
 	if tm.consoles[2].Buf.Len() != 0 {
 		t.Fatalf("ClearConsole should empty the buffer")
 	}
-	// Перерисовка пустой консоли на хост (active=0, консоль 2 не активна —
-	// хост не трогается).
+	// Redrawing an inactive empty console must not write to the host (active=0, console 2 is inactive).
+
 	if host.Len() != 0 {
 		t.Fatalf("clear of inactive console should not repaint host, got %q", host.String())
 	}
@@ -104,8 +104,8 @@ func TestNewlinesNormalized(t *testing.T) {
 
 func TestNilWriterSafe(t *testing.T) {
 	tm := NewTTYManager(nil)
-	tm.WriteConsole(0, "x") // не паникует
-	tm.WriteHost("y")      // не паникует
+	tm.WriteConsole(0, "x") // does not panic
+	tm.WriteHost("y")       // does not panic
 }
 
 func TestInitialState(t *testing.T) {
@@ -122,7 +122,7 @@ func TestInitialState(t *testing.T) {
 	if tm.Console(5) != nil {
 		t.Fatal("Console(5) should be nil")
 	}
-	// Env по умолчанию.
+	// Verify default environment values.
 	if tm.Console(0).Env["USER"] != "user" || tm.Console(0).Env["PATH"] != "/bin" {
 		t.Fatalf("default env wrong: %v", tm.Console(0).Env)
 	}

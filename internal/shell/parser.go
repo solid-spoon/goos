@@ -1,5 +1,5 @@
-// Package shell — пользовательское окружение GoOS: парсер команд,
-// шелл с пайпами/редиректами/фоном и мини-редактор.
+// Package shell provides the GoOS user environment: command parsing,
+// a shell with pipelines, redirection, background jobs, and a mini-editor.
 package shell
 
 import (
@@ -7,44 +7,44 @@ import (
 	"strings"
 )
 
-// Redirection — тип перенаправления вывода.
+// Redirection is the output redirection mode.
 type Redirection int
 
 const (
-	// RedirNone — без перенаправления.
+	// RedirNone means output is not redirected.
 	RedirNone Redirection = iota
-	// RedirWrite — `>` (перезапись).
+	// RedirWrite means overwrite output using `>`.
 	RedirWrite
-	// RedirAppend — `>>` (дописывание).
+	// RedirAppend means append output using `>>`.
 	RedirAppend
 )
 
-// Command — одна команда (один stage пайплайна) в нормализованном виде.
+// Command represents one normalized command (pipeline stage).
 type Command struct {
-	Name string   // имя утилиты (первый токен, без кавычек)
-	Args []string // аргументы без программы
-	Out  string   // путь файла для редиректа ("" если нет)
+	Name string   // command name (first token, without quotes)
+	Args []string // arguments, excluding the command name
+	Out  string   // output redirection path, or empty if unset
 	Mode Redirection
 }
 
-// Pipeline — результат разбора строки: стадии пайплайна + признак фона.
+// Pipeline is a parsed command line with its stages and background flag.
 type Pipeline struct {
 	Stages []Command
-	Bg     bool // `&` в конце
+	Bg     bool // true when the command ends with `&`
 }
 
-// ErrEmptyCommand — пустая строка после разбора.
+// ErrEmptyCommand indicates that the parsed command is empty.
 var ErrEmptyCommand = errors.New("empty command")
 
-// ErrUnclosedQuote — кавычка не закрыта до конца строки.
+// ErrUnclosedQuote indicates that a quote was not closed before the end of the line.
 var ErrUnclosedQuote = errors.New("unclosed quote")
 
-// ErrDanglingRedir — `>`/`>>` без имени файла.
+// ErrDanglingRedir indicates that `>` or `>>` has no file name.
 var ErrDanglingRedir = errors.New("redirection without target")
 
-// ParsePipeline разбирает строку команды: пайпы `|`, редиректы `>` `>>`,
-// фон `&`, одинарные/двойные кавычки, `$VAR` остаётся нетронутым
-// (раскрытие переменных — на стороне шелла, где есть env).
+// ParsePipeline parses a command line with pipes (`|`), redirection (`>` and `>>`),
+// background execution (`&`), and single/double quotes. `$VAR` is left unchanged
+// because variable expansion requires the shell environment.
 func ParsePipeline(line string) (Pipeline, error) {
 	raw := strings.TrimSpace(line)
 	if raw == "" {
@@ -71,7 +71,7 @@ func ParsePipeline(line string) (Pipeline, error) {
 		}
 		cmd := Command{Name: tokens[0]}
 		args := tokens[1:]
-		// Выделяем редиректы (они могут стоять в любой позиции).
+		// Extract redirections, which may appear anywhere in the command.
 		var out string
 		mode := RedirNone
 		for i := 0; i < len(args); i++ {
@@ -108,7 +108,7 @@ func ParsePipeline(line string) (Pipeline, error) {
 	return Pipeline{Stages: stages, Bg: bg}, nil
 }
 
-// splitTop разбивает строку по разделителю, игнорируя вхождения внутри кавычек.
+// splitTop splits a string on a separator while ignoring quoted occurrences.
 func splitTop(s string, sep byte) []string {
 	var out []string
 	var cur strings.Builder
@@ -135,8 +135,8 @@ func splitTop(s string, sep byte) []string {
 	return out
 }
 
-// tokenize разбивает строку на токены с поддержкой кавычек и escape `\`.
-// Кавычки снимаются, `\x` внутри кавычек — литеральный x; вне кавычек `\` экранирует следующий символ.
+// tokenize splits a string into tokens with quote and escape (`\`) support.
+// Quotes are removed; `\x` inside quotes is literal x, while outside quotes `\` escapes the next character.
 func tokenize(s string) ([]string, error) {
 	var tokens []string
 	var cur strings.Builder

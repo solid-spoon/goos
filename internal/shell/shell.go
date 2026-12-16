@@ -11,52 +11,52 @@ import (
 	"strings"
 	"time"
 
-	"goos/internal/asm"
-	"goos/internal/kernel"
-	"goos/internal/proc"
-	"goos/internal/tty"
-	"goos/internal/vfs"
+	"github.com/solid-spoon/goos/internal/asm"
+	"github.com/solid-spoon/goos/internal/kernel"
+	"github.com/solid-spoon/goos/internal/proc"
+	"github.com/solid-spoon/goos/internal/tty"
+	"github.com/solid-spoon/goos/internal/vfs"
 )
 
-// RunTimeout — максимальное время ожидания завершения `run <bin>`.
+// RunTimeout is the maximum time to wait for `run <bin>` to finish.
 const RunTimeout = 2 * time.Second
 
-// ReapGrace — как долго зомби хранится после выхода (чтобы run/fg успели
-// прочитать вывод), прежде чем GC демон ядра его удалит.
+// ReapGrace is how long an exited process remains available for `run` or `fg` to
+// collect its output before the kernel cleanup worker removes it.
 const ReapGrace = 2 * time.Second
 
-// ErrRunTimeout — `run` не завершился за RunTimeout.
+// ErrRunTimeout indicates that `run` exceeded RunTimeout.
 var ErrRunTimeout = errors.New("run: timeout (process did not exit within 2s)")
 
-// ErrNoVFS — шелл не подключён к ядру (нельзя выполнить файловые операции).
+// ErrNoVFS indicates that the shell is not connected to a kernel for filesystem operations.
 var ErrNoVFS = errors.New("shell: vfs service unavailable")
 
-// Env — окружение шелла: ядро (шина), терминалы, cancel. Файловые и
-// процессные операции выполняются исключительно через шину (Call/Cast).
+// Env contains the shell environment: kernel bus, terminals, and cancellation. Filesystem and
+// process operations are performed exclusively through the bus (Call/Cast).
 type Env struct {
 	Kernel *kernel.Kernel
-	VFS    *vfs.VFSService // bootstrap-only (main): демо-контент, sync; шелл — через шину
+	VFS    *vfs.VFSService // bootstrap-only (main): sample content and sync; the shell uses the bus
 	TTY    *tty.TTYManager
 	Cancel context.CancelFunc
 }
 
-// ShellEnv — состояние шелла (env + индекс активной tty).
+// ShellEnv contains shell state and the active TTY index.
 type ShellEnv struct {
 	Env
 	TTYIdx int
 }
 
-// NewEnv создаёт окружение шелла.
+// NewEnv creates a shell environment.
 func NewEnv(k *kernel.Kernel, v *vfs.VFSService, t *tty.TTYManager, cancel context.CancelFunc) *Env {
 	return &Env{Kernel: k, VFS: v, TTY: t, Cancel: cancel}
 }
 
 // ---------------------------------------------------------------------------
-// Выполнение команд
+// Command execution.
 // ---------------------------------------------------------------------------
 
-// EvalLine разбирает и выполняет строку команды с учётом пайпов,
-// редиректов и фона. Возвращает текст вывода.
+// EvalLine parses and executes a command line with pipelines,
+// redirection, and background execution, then returns the output.
 func (s *ShellEnv) EvalLine(ctx context.Context, line string) (string, error) {
 	pl, err := ParsePipeline(line)
 	if err != nil {
@@ -68,7 +68,7 @@ func (s *ShellEnv) EvalLine(ctx context.Context, line string) (string, error) {
 	return s.evalPipeline(ctx, pl)
 }
 
-// evalPipeline выполняет пайплайн синхронно: вывод каждой стадии — stdin следующей.
+// evalPipeline runs a pipeline synchronously, passing each stage output to the next as stdin.
 func (s *ShellEnv) evalPipeline(ctx context.Context, pl Pipeline) (string, error) {
 	vc := s.activeConsole()
 	var stdin string
@@ -77,7 +77,7 @@ func (s *ShellEnv) evalPipeline(ctx context.Context, pl Pipeline) (string, error
 		if err != nil {
 			return out, err
 		}
-		// Редирект — только в последней стадии.
+		// Redirection is supported only on the final stage.
 		if i == len(pl.Stages)-1 {
 			return out, nil
 		}
@@ -86,8 +86,8 @@ func (s *ShellEnv) evalPipeline(ctx context.Context, pl Pipeline) (string, error
 	return stdin, nil
 }
 
-// evalBackground запускает пайплайн в фоновой горутине.
-// Для `run <bin> &` используется нативный фоновый spawn VM-процесса.
+// evalBackground runs a pipeline in a background goroutine.
+// `run <bin> &` starts a VM process in the background.
 func (s *ShellEnv) evalBackground(ctx context.Context, pl Pipeline) (string, error) {
 	vc := s.activeConsole()
 	if len(pl.Stages) == 1 && pl.Stages[0].Name == "run" && len(pl.Stages[0].Args) >= 1 {
@@ -106,10 +106,10 @@ func (s *ShellEnv) evalBackground(ctx context.Context, pl Pipeline) (string, err
 	return "[bg] started\n", nil
 }
 
-// execStage выполняет одну команду (один stage пайплайна).
-// Все файловые операции идут через шину ядра (Call), процессы — через Cast/Call.
+// execStage executes one command (one pipeline stage).
+// Filesystem operations use the kernel bus (Call); process operations use Cast/Call.
 func (s *ShellEnv) execStage(ctx context.Context, cmd Command, stdin string, vc *tty.VConsole) (string, error) {
-	// Раскрытие $VAR внутри аргументов (поддержка $PATH/x и т.п.).
+	// Expand $VAR in arguments, including forms such as $PATH/x.
 	for i := range cmd.Args {
 		cmd.Args[i] = expandVars(cmd.Args[i], vc.Env)
 	}
@@ -389,7 +389,7 @@ func (s *ShellEnv) waitProcess(ctx context.Context, pid int) (string, error) {
 }
 
 // ---------------------------------------------------------------------------
-// Высокоуровневые вызовы к модулям через шину ядра (Call/Cast).
+// High-level module calls through the kernel bus (Call/Cast).
 // ---------------------------------------------------------------------------
 
 func (s *ShellEnv) callVFS(ctx context.Context, action string, payload any) (any, error) {
@@ -447,7 +447,7 @@ func (s *ShellEnv) activeConsole() *tty.VConsole {
 	return s.TTY.ActiveConsole()
 }
 
-// EvalAndPrint — обёртка EvalLine с учётом истории (используется REPL).
+// EvalAndPrint wraps EvalLine and updates history; used by the REPL.
 func (s *ShellEnv) EvalAndPrint(ctx context.Context, line string) string {
 	line = strings.TrimSpace(line)
 	if line == "" {
@@ -462,9 +462,9 @@ func (s *ShellEnv) EvalAndPrint(ctx context.Context, line string) string {
 	return out
 }
 
-// RunREPL запускает интерактивный цикл шелла поверх reader.
-// Обрабатывает: Alt+1..3 (ESC + цифра), стрелки (history recall, курсор),
-// Ctrl+C (прерывание текущей строки), Ctrl+D (EOF -> shutdown), Backspace.
+// RunREPL starts the interactive shell loop using reader.
+// It handles Alt+1..3 (ESC plus a digit), arrow keys for history and cursor movement,
+// Ctrl+C to cancel the current line, Ctrl+D to shut down, and Backspace.
 func RunREPL(ctx context.Context, sh *ShellEnv, reader *bufio.Reader) {
 	for {
 		if ctx.Err() != nil {
@@ -478,7 +478,7 @@ func RunREPL(ctx context.Context, sh *ShellEnv, reader *bufio.Reader) {
 		line, err := readEditedLine(reader, sh, idx, vc)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
-				// Ctrl+D на пустой строке — мягкий shutdown.
+				// Ctrl+D on an empty line triggers a graceful shutdown.
 				_ = sh.callVFSVoid(ctx, "sync", nil)
 				sh.TTY.WriteConsole(idx, "\nbye\n")
 				if sh.Cancel != nil {
@@ -487,8 +487,8 @@ func RunREPL(ctx context.Context, sh *ShellEnv, reader *bufio.Reader) {
 			}
 			return
 		}
-		// Завершаем строку ввода в экранном буфере: текст команды + newline
-		// (prompt уже закоммичен в Buf в начале итерации).
+		// Commit the input line to the screen buffer: command text plus newline
+		// (the prompt was committed to Buf at the start of the loop).
 		sh.TTY.WriteConsole(idx, line+"\n")
 		if strings.HasPrefix(line, "edit ") {
 			target := strings.TrimSpace(strings.TrimPrefix(line, "edit "))
@@ -617,8 +617,8 @@ func readEditedLine(reader *bufio.Reader, sh *ShellEnv, idx int, vc *tty.VConsol
 	}
 }
 
-// runMiniEditor — простой построчный редактор VFS (:w, :q, :wq).
-// Чтение/зись идут через шину ядра (Call), как и все остальные команды.
+// runMiniEditor is a simple line editor for the VFS (:w, :q, :wq).
+// Reads and writes use the kernel bus (Call), like other shell operations.
 func runMiniEditor(ctx context.Context, sh *ShellEnv, filePath string, reader *bufio.Reader) {
 	vc := sh.activeConsole()
 	fullPath := resolvePath(vc.Cwd, filePath)
@@ -659,8 +659,8 @@ func runMiniEditor(ctx context.Context, sh *ShellEnv, filePath string, reader *b
 	}
 }
 
-// SampleDemoASM — демо-программа (сумма 1..10), кладётся в /home/user/demo.asm.
-const SampleDemoASM = `; Считаем сумму 1..10 и выводим через SYSCALL 1
+// SampleDemoASM is a sample program that sums 1..10; installed as /home/user/demo.asm.
+const SampleDemoASM = `; Sum 1..10 and print the result with SYSCALL 1
 MOV R0, 0      ; acc = 0
 MOV R1, 1      ; i = 1
 MOV R2, 11     ; limit = 11

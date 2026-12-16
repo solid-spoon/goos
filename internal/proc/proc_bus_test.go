@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"goos/internal/kernel"
-	"goos/internal/vm"
+	"github.com/solid-spoon/goos/internal/kernel"
+	"github.com/solid-spoon/goos/internal/vm"
 )
 
 func TestBusSpawnOutputExitReap(t *testing.T) {
@@ -18,7 +18,7 @@ func TestBusSpawnOutputExitReap(t *testing.T) {
 	p := NewProcService()
 	k.Register(ctx, p)
 
-	// Спавним через шину (Call — нужен PID).
+	// Spawn through the bus; Call is needed to retrieve the PID.
 	rep, err := k.Call(ctx, "test", "proc", "spawn", map[string]any{
 		"ppid": 1, "name": "hltprog", "tty": "tty1", "code": []byte{vm.OpHLT},
 	})
@@ -30,7 +30,7 @@ func TestBusSpawnOutputExitReap(t *testing.T) {
 		t.Fatal("spawn returned pid 0")
 	}
 
-	// Ждём завершения: планировщик тикает каждые 10 мс, HLT — сразу.
+	// Wait for completion; the scheduler ticks every 10 ms and HLT exits immediately.
 	deadline := time.Now().Add(3 * time.Second)
 	var exitCode int
 	for time.Now().Before(deadline) {
@@ -48,7 +48,7 @@ func TestBusSpawnOutputExitReap(t *testing.T) {
 		t.Fatalf("exit code want ExitOK(0), got %d", exitCode)
 	}
 
-	// Reap через шину.
+	// Reap through the bus.
 	reapRep, err := k.Call(ctx, "test", "proc", "reap", pid)
 	if err != nil {
 		t.Fatalf("reap via bus: %v", err)
@@ -56,7 +56,7 @@ func TestBusSpawnOutputExitReap(t *testing.T) {
 	if code, _ := reapRep.(int); code != ExitOK {
 		t.Fatalf("reap want exit 0, got %v", reapRep)
 	}
-	// После reap процесс исчезает из таблицы.
+	// The process is removed from the table after reaping.
 	psRep, err := k.Call(ctx, "test", "proc", "ps", nil)
 	if err != nil {
 		t.Fatalf("ps via bus: %v", err)
@@ -77,7 +77,7 @@ func TestBusKillAction(t *testing.T) {
 	p := NewProcService()
 	k.Register(ctx, p)
 
-	// Бесконечный цикл: JMP 0 (опкод 0x20 + адрес 0).
+	// Infinite loop: JMP 0 (opcode 0x20 plus address 0).
 	code := []byte{vm.OpJMP, 0, 0, 0, 0}
 	rep, err := k.Call(ctx, "test", "proc", "spawn", map[string]any{
 		"ppid": 1, "name": "looper", "tty": "tty1", "code": code,
@@ -87,11 +87,11 @@ func TestBusKillAction(t *testing.T) {
 	}
 	pid, _ := rep.(int)
 
-	// Kill через Cast.
+	// Kill through Cast.
 	if err := k.Cast("test", "proc", "kill", pid); err != nil {
 		t.Fatalf("kill cast: %v", err)
 	}
-	// Ждём перехода в ZOMBIE с кодом ExitKill.
+	// Wait for the process to enter ZOMBIE with exit code ExitKill.
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		exitRep, _ := k.Call(ctx, "test", "proc", "exit", pid)
@@ -145,7 +145,7 @@ func TestProcExitEventPublished(t *testing.T) {
 		t.Fatalf("spawn: %v", err)
 	}
 
-	// Ждём событие proc.exit.
+	// Wait for the proc.exit event.
 	select {
 	case msg := <-ch:
 		payload, _ := msg.Payload.(map[string]any)
@@ -166,10 +166,10 @@ func TestProcModuleRunReturnsOnCancel(t *testing.T) {
 	p := NewProcService()
 	k.Register(ctx, p)
 
-	// Run модуля — вечный цикл; отменяем ctx, модуль должен завершиться.
+	// Run is a loop; cancel the context and verify that the module exits.
 	runDone := make(chan error, 1)
 	go func() {
-		// Прямой запуск Run с пустым inbox — только для проверки ctx-отмены.
+		// Run directly with an empty inbox to test context cancellation.
 		in := make(chan kernel.Message)
 		runDone <- p.Run(ctx, k, in)
 	}()

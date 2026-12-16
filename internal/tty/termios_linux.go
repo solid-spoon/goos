@@ -1,7 +1,7 @@
 //go:build linux
 
-// Package tty — драйвер терминала и виртуальные консоли GoOS.
-// Этот файл: Linux-реализация raw-режима (ioctl TCGETS/TCSETSF).
+// Package tty provides terminal handling and GoOS virtual consoles.
+// This file implements raw mode on Linux using ioctl TCGETS/TCSETSF.
 package tty
 
 import (
@@ -9,7 +9,7 @@ import (
 	"unsafe"
 )
 
-// rawTermios — минимальная копия struct termios (Linux).
+// rawTermios is the minimal Linux termios structure required here.
 type rawTermios struct {
 	Iflag  uint32
 	Oflag  uint32
@@ -21,20 +21,20 @@ type rawTermios struct {
 	Ospeed uint32
 }
 
-// RawSession — сессия raw-режима терминала с восстановлением.
+// RawSession represents a terminal raw-mode session that can be restored.
 type RawSession struct {
 	fd   uintptr
 	orig rawTermios
 	ok   bool
 }
 
-// Linux ioctl-коды termios.
+// Linux termios ioctl request codes.
 const (
 	tcgets  uintptr = 0x5401 // TCGETS
 	tcsetsf uintptr = 0x5404 // TCSETSF
 )
 
-// Linux termios-флаги.
+// Linux termios flags.
 const (
 	tBRKINT = 0x0002
 	tICRNL  = 0x0100
@@ -51,7 +51,7 @@ const (
 	tVTIME  = 5
 )
 
-// enterRawTermios переводит stdin в raw-режим (Linux ioctl).
+// enterRawTermios switches stdin to raw mode using Linux ioctl.
 func enterRawTermios(fd uintptr) (*RawSession, error) {
 	rs := &RawSession{fd: fd}
 	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, fd, tcgets, uintptr(unsafe.Pointer(&rs.orig))); errno != 0 {

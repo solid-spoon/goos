@@ -4,13 +4,13 @@ import (
 	"testing"
 	"time"
 
-	"goos/internal/vm"
+	"github.com/solid-spoon/goos/internal/vm"
 )
 
-// hltCode — минимальная программа VM: HLT (немедленный выход).
+// hltCode returns a minimal VM program that exits immediately with HLT.
 var hltCode = []byte{vm.OpHLT}
 
-// loopCode — бесконечный цикл JMP 0 (для kill-тестов).
+// loopCode returns an infinite JMP 0 loop for kill tests.
 var loopCode = append([]byte{vm.OpJMP}, 0, 0, 0, 0)
 
 func TestSpawnSnapshotStates(t *testing.T) {
@@ -55,12 +55,12 @@ func TestKillSetsZombieExitKill(t *testing.T) {
 	if err != nil || code != ExitKill {
 		t.Fatalf("ExitCode after kill want %d, got %d err=%v", ExitKill, code, err)
 	}
-	// Вывод и done-флаг через GetOutput.
+	// Read process output and completion state through GetOutput.
 	_, done, err := p.GetOutput(pid)
 	if err != nil || !done {
 		t.Fatalf("GetOutput done want true, got %v err=%v", done, err)
 	}
-	// Повторный Kill — ошибка (уже exited).
+	// Killing an already-exited process returns an error.
 	if err := p.Kill(pid); err == nil {
 		t.Fatal("second Kill should fail")
 	}
@@ -131,7 +131,7 @@ func TestReapStaleGraceZero(t *testing.T) {
 	p := NewProcService()
 	pid, _ := p.Spawn(0, "loop", "tty1", loopCode)
 	_ = p.Kill(pid)
-	// Zombie только что вышел; grace=0 => cutoff=now, ExitedAt<=now -> reaped.
+	// The zombie just exited; with zero grace, it is immediately eligible for reaping.
 	n := p.ReapStale(0)
 	if n != 1 {
 		t.Fatalf("ReapStale(0) want 1, got %d", n)
@@ -145,7 +145,7 @@ func TestReapStaleKeepsFreshZombie(t *testing.T) {
 	p := NewProcService()
 	pid, _ := p.Spawn(0, "loop", "tty1", loopCode)
 	_ = p.Kill(pid)
-	// Большая grace: свежий зомби не трогаем.
+	// A long grace period keeps a recent zombie in the table.
 	if n := p.ReapStale(time.Hour); n != 0 {
 		t.Fatalf("ReapStale(1h) want 0, got %d", n)
 	}

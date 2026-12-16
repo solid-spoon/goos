@@ -1,6 +1,6 @@
-// Package asm — мини-ассемблер GoOS: компилирует простой текстовый ассемблер
-// с метками (двухпроходная сборка, поддерживаются форвард-ссылки) в бинарный
-// формат GoOS: магик "GOOSB001" + uint32 len(code) + code.
+// Package asm implements a small GoOS assembler. It compiles a text assembly
+// language with labels and forward references using two passes into the GoOS
+// binary format: magic "GOOSB001", uint32 code length, and code bytes.
 package asm
 
 import (
@@ -11,13 +11,13 @@ import (
 	"strconv"
 	"strings"
 
-	"goos/internal/vm"
+	"github.com/solid-spoon/goos/internal/vm"
 )
 
-// MagicGoOS — сигнатура исполняемого файла GoOS.
+// MagicGoOS is the signature of a GoOS executable.
 const MagicGoOS = "GOOSB001"
 
-// instruction — размер опкод+операнды в байтах.
+// Instruction size constants include the opcode and operands, in bytes.
 const (
 	sizeHLT    = 1
 	sizeRegReg = 1 + 8 // MOV reg,reg / LOAD / STORE / ADD / SUB / MUL / CMP
@@ -26,7 +26,7 @@ const (
 	sizeSys    = 1 + 4 // SYSCALL
 )
 
-// parseReg разбирает токен регистра (R0..R7).
+// parseReg parses a register token (R0..R7).
 func parseReg(tok string) (uint32, bool) {
 	tok = strings.ToUpper(strings.TrimSuffix(strings.TrimSpace(tok), ","))
 	if len(tok) == 2 && tok[0] == 'R' && tok[1] >= '0' && tok[1] <= '7' {
@@ -35,8 +35,8 @@ func parseReg(tok string) (uint32, bool) {
 	return 0, false
 }
 
-// Assemble компилирует ассемблер с метками (`loop:`) в бинарник GoOS.
-// Невалидные регистры и неизвестные инструкции — ошибка на этапе сборки.
+// Assemble compiles GoOS assembly with labels (for example, `loop:`).
+// Invalid registers and unknown instructions are reported during assembly.
 func Assemble(src string) ([]byte, error) {
 	type lineItem struct {
 		raw string
@@ -215,7 +215,7 @@ func Assemble(src string) ([]byte, error) {
 	return out.Bytes(), nil
 }
 
-// DecodeBinary извлекает код из контейнера GoOS (магик + размер + код).
+// DecodeBinary extracts code from a GoOS executable container.
 func DecodeBinary(raw []byte) ([]byte, error) {
 	if len(raw) < len(MagicGoOS)+4 || string(raw[:len(MagicGoOS)]) != MagicGoOS {
 		return nil, errors.New("invalid GoOS binary header")
