@@ -31,11 +31,11 @@ var ErrRunTimeout = errors.New("run: timeout (process did not exit within 2s)")
 // ErrNoVFS — шелл не подключён к ядру (нельзя выполнить файловые операции).
 var ErrNoVFS = errors.New("shell: vfs service unavailable")
 
-// Env — окружение шелла: сервисы и состояние активной консоли.
+// Env — окружение шелла: ядро (шина), терминалы, cancel. Файловые и
+// процессные операции выполняются исключительно через шину (Call/Cast).
 type Env struct {
 	Kernel *kernel.Kernel
-	VFS    *vfs.VFSService // используется только main'ом для bootstrap; шелл работает через шину
-	Proc   *proc.ProcService
+	VFS    *vfs.VFSService // bootstrap-only (main): демо-контент, sync; шелл — через шину
 	TTY    *tty.TTYManager
 	Cancel context.CancelFunc
 }
@@ -47,8 +47,8 @@ type ShellEnv struct {
 }
 
 // NewEnv создаёт окружение шелла.
-func NewEnv(k *kernel.Kernel, v *vfs.VFSService, p *proc.ProcService, t *tty.TTYManager, cancel context.CancelFunc) *Env {
-	return &Env{Kernel: k, VFS: v, Proc: p, TTY: t, Cancel: cancel}
+func NewEnv(k *kernel.Kernel, v *vfs.VFSService, t *tty.TTYManager, cancel context.CancelFunc) *Env {
+	return &Env{Kernel: k, VFS: v, TTY: t, Cancel: cancel}
 }
 
 // ---------------------------------------------------------------------------
@@ -94,7 +94,7 @@ func (s *ShellEnv) evalBackground(ctx context.Context, pl Pipeline) (string, err
 		binPath := resolvePath(vc.Cwd, expandVars(pl.Stages[0].Args[0], vc.Env))
 		if rawBin, err := s.vfsRead(ctx, binPath); err == nil {
 			if code, err := asm.DecodeBinary(rawBin); err == nil {
-				if pid, err := s.procCastSpawn(ctx, 1, path.Base(binPath)+"&", vc.Name, code); err == nil {
+				if pid, err := s.procSpawn(ctx, 1, path.Base(binPath)+"&", vc.Name, code); err == nil {
 					return fmt.Sprintf("[bg] started pid %d\n", pid), nil
 				}
 			}
@@ -217,7 +217,11 @@ func (s *ShellEnv) execStage(ctx context.Context, cmd Command, stdin string, vc 
 			return "", err
 		}
 	case "ps":
-		snaps := s.Proc.Snapshot()
+		rep, err := s.callProc(ctx, "ps", nil)
+		if err != nil {
+			return "", err
+		}
+		snaps, _ := rep.([]proc.ProcInfo)
 		stdout.WriteString("PID  PPID TTY   STATE    TICKS  CPU       EXIT NAME\n")
 		for _, pr := range snaps {
 			exit := "-"
@@ -253,7 +257,11 @@ func (s *ShellEnv) execStage(ctx context.Context, cmd Command, stdin string, vc 
 		}
 		stdout.WriteString(out)
 	case "reap":
-		n := s.Proc.ReapAll()
+		rep, err := s.callProc(ctx, "reapall", nil)
+		if err != nil {
+			return "", err
+		}
+		n, _ := rep.(int)
 		stdout.WriteString(fmt.Sprintf("reaped %d zombie(s)\n", n))
 	case "asm":
 		if len(cmd.Args) < 1 {
@@ -289,7 +297,7 @@ func (s *ShellEnv) execStage(ctx context.Context, cmd Command, stdin string, vc 
 		if err != nil {
 			return "", err
 		}
-		pid, err := s.procCastSpawn(ctx, 1, path.Base(binPath), vc.Name, code)
+		pid, err := s.procSpawn(ctx, 1, path.Base(binPath), vc.Name, code)
 		if err != nil {
 			return "", err
 		}
@@ -299,7 +307,11 @@ func (s *ShellEnv) execStage(ctx context.Context, cmd Command, stdin string, vc 
 		}
 		stdout.WriteString(out)
 	case "top":
-		snaps := s.Proc.Snapshot()
+		rep, err := s.callProc(ctx, "ps", nil)
+		if err != nil {
+			return "", err
+		}
+		snaps, _ := rep.([]proc.ProcInfo)
 		stdout.WriteString(fmt.Sprintf("=== GoOS TOP | procs=%d ===\n", len(snaps)))
 		for _, pr := range snaps {
 			stdout.WriteString(fmt.Sprintf("PID=%d PPID=%d %s [%s] ticks=%d exit=%d\n",
@@ -335,16 +347,17 @@ func (s *ShellEnv) execStage(ctx context.Context, cmd Command, stdin string, vc 
 	return res, nil
 }
 
-// waitProcess ждёт завершения VM-процесса (polling, не блокируя модуль proc),
-// собирает вывод, код возврата и reap'ит зомби.
+// waitProcess waits for a VM process to exit (polling — the proc module's
+// loop must never block, or the scheduler stalls), collects output and exit
+// code, then reaps the zombie via the bus so the table stays bounded.
 func (s *ShellEnv) waitProcess(ctx context.Context, pid int) (string, error) {
 	deadline := time.Now().Add(RunTimeout)
 	for {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
-		// Через шину: action "output" возвращает {output, done}.
-		rep, err := s.Kernel.Call(ctx, "shell", "proc", "output", pid)
+		// Via the bus: action "output" returns {output, done}.
+		rep, err := s.callProc(ctx, "output", pid)
 		if err != nil {
 			return "", err
 		}
@@ -352,9 +365,9 @@ func (s *ShellEnv) waitProcess(ctx context.Context, pid int) (string, error) {
 		txt, _ := m["output"].(string)
 		done, _ := m["done"].(bool)
 		if done {
-			exitRep, _ := s.Kernel.Call(ctx, "shell", "proc", "exit", pid)
+			exitRep, _ := s.callProc(ctx, "exit", pid)
 			exitCode, _ := exitRep.(int)
-			_, _ = s.Proc.Reap(pid) // родитель reap'ит сразу — зомби не копятся
+			_, _ = s.callProc(ctx, "reap", pid) // parent reaps immediately
 			suffix := fmt.Sprintf("[pid %d exited]\n", pid)
 			if exitCode != proc.ExitOK {
 				suffix = fmt.Sprintf("[pid %d exit=%d]\n", pid, exitCode)
@@ -362,9 +375,9 @@ func (s *ShellEnv) waitProcess(ctx context.Context, pid int) (string, error) {
 			return fmt.Sprintf("%s%s", suffix, txt), nil
 		}
 		if !time.Now().Before(deadline) {
-			// Таймаут: убиваем и reap'им, чтобы процесс не жрал кванты.
+			// Timeout: kill and reap so the process stops eating quanta.
 			_ = s.procCastKill(ctx, pid)
-			_, _ = s.Proc.Reap(pid)
+			_, _ = s.callProc(ctx, "reap", pid)
 			return "", ErrRunTimeout
 		}
 		select {
@@ -406,36 +419,24 @@ func (s *ShellEnv) vfsRead(ctx context.Context, p string) ([]byte, error) {
 	return b, nil
 }
 
-// procCastSpawn спавнит процесс через Cast (fire-and-forget) и возвращает PID
-// через последующий snapshot (PID присваивается в proc-модуле).
-func (s *ShellEnv) procCastSpawn(ctx context.Context, ppid int, name, ttyName string, code []byte) (int, error) {
-	before := s.Proc.Snapshot()
-	_ = s.Kernel.Cast("shell", "proc", "spawn", map[string]any{
+func (s *ShellEnv) callProc(ctx context.Context, action string, payload any) (any, error) {
+	return s.Kernel.Call(ctx, "shell", "proc", action, payload)
+}
+
+// procSpawn spawns a VM process synchronously via Call; proc module replies
+// with the assigned PID (no table-diffing race, no lost PID under GC reap).
+func (s *ShellEnv) procSpawn(ctx context.Context, ppid int, name, ttyName string, code []byte) (int, error) {
+	rep, err := s.callProc(ctx, "spawn", map[string]any{
 		"ppid": ppid, "name": name, "tty": ttyName, "code": code,
 	})
-	// Ждём появления нового PCB (spawn обрабатывается в цикле proc-модуля).
-	deadline := time.Now().Add(500 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		snap := s.Proc.Snapshot()
-		if len(snap) > len(before) {
-			// Новый процесс — максимальный PID.
-			max := 0
-			for _, pr := range snap {
-				if pr.PID > max {
-					max = pr.PID
-				}
-			}
-			if max > 0 {
-				return max, nil
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return 0, ctx.Err()
-		case <-time.After(5 * time.Millisecond):
-		}
+	if err != nil {
+		return 0, err
 	}
-	return 0, fmt.Errorf("proc: spawn did not complete for %s", name)
+	pid, _ := rep.(int)
+	if pid == 0 {
+		return 0, fmt.Errorf("proc: spawn returned no pid for %s", name)
+	}
+	return pid, nil
 }
 
 func (s *ShellEnv) procCastKill(ctx context.Context, pid int) error {

@@ -54,10 +54,10 @@ func main() {
 		vfsSvc.InitSamplePrograms(shell.SampleDemoASM, bin)
 	}
 
-	// Стартовый фоновый демон-счётчик через шину (Cast), не напрямую.
+	// Стартовый фоновый демон-счётчик через шину (Call — нужен PID/результат).
 	if bin, err := asm.Assemble("MOV R0, 42\nSYSCALL 1\nHLT\n"); err == nil {
 		if dec, err := asm.DecodeBinary(bin); err == nil {
-			_ = k.Cast("kernel", "proc", "spawn", map[string]any{
+			_, _ = k.Call(ctx, "kernel", "proc", "spawn", map[string]any{
 				"ppid": 0, "name": "initd", "tty": "tty1", "code": dec,
 			})
 		}
@@ -98,7 +98,7 @@ func main() {
 		}()
 	}
 
-	sh := shell.NewEnv(k, vfsSvc, procSvc, ttyMgr, stop)
+	sh := shell.NewEnv(k, vfsSvc, ttyMgr, stop)
 	repl := &shell.ShellEnv{Env: *sh, TTYIdx: 0}
 
 	ttyMgr.Switch(0)

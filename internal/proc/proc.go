@@ -380,6 +380,8 @@ func (p *ProcService) Run(ctx context.Context, k *kernel.Kernel, in <-chan kerne
 				} else {
 					kernel.ReplyOK(msg, code)
 				}
+			case "reapall":
+				kernel.ReplyOK(msg, p.ReapAll())
 			default:
 				kernel.ReplyErr(msg, fmt.Errorf("proc: unknown action %q", msg.Action))
 			}
