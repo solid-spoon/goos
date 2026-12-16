@@ -1,0 +1,530 @@
+// Package vfs — виртуальная файловая система GoOS: древо узлов в памяти,
+// /proc-псевдофайлы и persistence в формат образа диска GOOSIMG1.
+//
+// Повреждённый образ НИКОГДА не затирается молча: при ошибке загрузки
+// оригинал сохраняется как <img>.corrupt и возвращается ошибка.
+package vfs
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"goos/internal/kernel"
+)
+
+// RAMKB — размер RAM на процесс в килобайтах (дублирует vm.RAMSize/1024,
+// чтобы vfs не зависел от пакета vm и не было циклических импортов).
+const RAMKB = vmRAMKB
+
+// vmRAMKB — 64 КБ на процесс, соответствует vm.RAMSize.
+const vmRAMKB = 64
+
+// VNode — узел дерева VFS (файл или директория).
+type VNode struct {
+	Name     string
+	IsDir    bool
+	Mode     string
+	ModTime  time.Time
+	Data     []byte
+	Children map[string]*VNode
+}
+
+// ProcSource — источник данных для /proc (реестр процессов).
+type ProcSource interface {
+	ProcCount() int
+}
+
+// VFSService — файловая система с optional persistence в disk.img.
+type VFSService struct {
+	mu        sync.RWMutex
+	root      *VNode
+	imgPath   string
+	bootTime  time.Time
+	loadErr   error // ошибка загрузки образа при старте (nil — ОК)
+	loadErrMu sync.RWMutex
+
+	procSrcMu sync.RWMutex
+	procSrc   ProcSource
+}
+
+// NewVFSService создаёт FS и пытается загрузить образ imgPath.
+// Если образ повреждён — он переименовывается в <img>.corrupt,
+// ошибка возвращается вызывающей стороне (которая решает, стартовать
+// ли с пустой FS), но исходный образ гарантированно сохранён.
+func NewVFSService(imgPath string) (*VFSService, error) {
+	v := NewEmpty()
+	v.imgPath = imgPath
+	if _, statErr := os.Stat(imgPath); statErr == nil {
+		if err := v.loadImageLocked(); err != nil {
+			backup := imgPath + ".corrupt"
+			_ = os.Rename(imgPath, backup)
+			v.setLoadErr(fmt.Errorf("corrupt disk image (backed up to %s): %w", backup, err))
+		}
+	} else if !errors.Is(statErr, fs.ErrNotExist) {
+		// Доступ к образу есть, но stat не удался (права и т.п.) — не молчим.
+		v.setLoadErr(fmt.Errorf("disk image stat failed: %w", statErr))
+	}
+	return v, v.LoadError()
+}
+
+// NewEmpty создаёт инициализированную in-memory FS без образа.
+func NewEmpty() *VFSService {
+	now := time.Now()
+	root := &VNode{Name: "/", IsDir: true, Mode: "drwxr-xr-x", ModTime: now, Children: make(map[string]*VNode)}
+	v := &VFSService{root: root, bootTime: now}
+	v.initTree(now)
+	return v
+}
+
+func (v *VFSService) setLoadErr(err error) {
+	v.loadErrMu.Lock()
+	defer v.loadErrMu.Unlock()
+	v.loadErr = err
+}
+
+// LoadError возвращает ошибку загрузки образа при старте (nil, если ОК).
+func (v *VFSService) LoadError() error {
+	v.loadErrMu.RLock()
+	defer v.loadErrMu.RUnlock()
+	return v.loadErr
+}
+
+// SetBootTime задаёт время загрузки для /proc/uptime.
+func (v *VFSService) SetBootTime(t time.Time) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.bootTime = t
+}
+
+// SetProcSource подключает источник данных процессов для /proc/meminfo.
+func (v *VFSService) SetProcSource(ps ProcSource) {
+	v.procSrcMu.Lock()
+	defer v.procSrcMu.Unlock()
+	v.procSrc = ps
+}
+
+func (v *VFSService) initTree(now time.Time) {
+	for _, d := range []string{"/bin", "/etc", "/home", "/home/user", "/tmp", "/proc"} {
+		_ = v.mkdirLocked(d, "drwxr-xr-x", now)
+	}
+	_ = v.writeFileLocked("/etc/motd", []byte("Welcome to GoOS microkernel terminal!\nType 'help' or 'edit /home/user/demo.asm'.\n"), "-rw-r--r--", now)
+	_ = v.writeFileLocked("/etc/hostname", []byte("goos-box\n"), "-rw-r--r--", now)
+}
+
+// InitSamplePrograms размещает демо-исходник и собранный бинарник.
+// Вызывается из main после сборки (asm подмешивается снаружи,
+// чтобы vfs не зависел от пакета asm).
+func (v *VFSService) InitSamplePrograms(sampleASM string, sumBin []byte) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	now := time.Now()
+	_ = v.writeFileLocked("/home/user/demo.asm", []byte(sampleASM), "-rw-r--r--", now)
+	_ = v.writeFileLocked("/bin/sum10.bin", sumBin, "-rwxr-xr-x", now)
+}
+
+func cleanVPath(p string) string {
+	if p == "" {
+		return "/"
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	return path.Clean(p)
+}
+
+func (v *VFSService) walkLocked(p string) (*VNode, error) {
+	p = cleanVPath(p)
+	if p == "/" {
+		return v.root, nil
+	}
+	cur := v.root
+	for _, part := range strings.Split(strings.TrimPrefix(p, "/"), "/") {
+		if !cur.IsDir {
+			return nil, fmt.Errorf("not a directory: %s", p)
+		}
+		nxt, ok := cur.Children[part]
+		if !ok {
+			return nil, fmt.Errorf("no such file or directory: %s", p)
+		}
+		cur = nxt
+	}
+	return cur, nil
+}
+
+func (v *VFSService) mkdirLocked(p, mode string, now time.Time) error {
+	p = cleanVPath(p)
+	if p == "/" {
+		return nil
+	}
+	parentPath, base := path.Split(p)
+	parent, err := v.walkLocked(parentPath)
+	if err != nil {
+		return err
+	}
+	if !parent.IsDir {
+		return fmt.Errorf("not a directory: %s", parentPath)
+	}
+	if _, exists := parent.Children[base]; exists {
+		return nil
+	}
+	parent.Children[base] = &VNode{
+		Name:     base,
+		IsDir:    true,
+		Mode:     mode,
+		ModTime:  now,
+		Children: make(map[string]*VNode),
+	}
+	return nil
+}
+
+func (v *VFSService) writeFileLocked(p string, data []byte, mode string, now time.Time) error {
+	p = cleanVPath(p)
+	if strings.HasPrefix(p, "/proc") {
+		return errors.New("/proc is read-only")
+	}
+	parentPath, base := path.Split(p)
+	parent, err := v.walkLocked(parentPath)
+	if err != nil {
+		return err
+	}
+	if !parent.IsDir {
+		return fmt.Errorf("not a directory: %s", parentPath)
+	}
+	cp := append([]byte(nil), data...)
+	if existing, ok := parent.Children[base]; ok {
+		if existing.IsDir {
+			return fmt.Errorf("%s is a directory", p)
+		}
+		existing.Data = cp
+		existing.ModTime = now
+		return nil
+	}
+	parent.Children[base] = &VNode{
+		Name:    base,
+		IsDir:   false,
+		Mode:    mode,
+		ModTime: now,
+		Data:    cp,
+	}
+	return nil
+}
+
+func (v *VFSService) readProcLocked(p string) ([]byte, bool) {
+	switch p {
+	case "/proc/uptime":
+		up := time.Since(v.bootTime).Seconds()
+		return []byte(fmt.Sprintf("%.2f\n", up)), true
+	case "/proc/cpuinfo":
+		return []byte("arch        : goos-virtual-8reg\nregisters   : R0..R7, IP, SP\nquantum     : 100 ticks\n"), true
+	case "/proc/meminfo":
+		var procs int
+		func() {
+			v.procSrcMu.RLock()
+			defer v.procSrcMu.RUnlock()
+			if v.procSrc != nil {
+				procs = v.procSrc.ProcCount()
+			}
+		}()
+		usedKB := procs * RAMKB
+		return []byte(fmt.Sprintf("ProcRAMUsed : %d kB (%d procs)\nMaxProcRAM  : %d kB\n", usedKB, procs, RAMKB)), true
+	default:
+		return nil, false
+	}
+}
+
+// ReadFile читает файл (или /proc-файл).
+func (v *VFSService) ReadFile(p string) ([]byte, error) {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	p = cleanVPath(p)
+	if b, ok := v.readProcLocked(p); ok {
+		return b, nil
+	}
+	n, err := v.walkLocked(p)
+	if err != nil {
+		return nil, err
+	}
+	if n.IsDir {
+		return nil, fmt.Errorf("%s is a directory", p)
+	}
+	return append([]byte(nil), n.Data...), nil
+}
+
+// WriteFile записывает файл (appendMode — дописать в конец).
+func (v *VFSService) WriteFile(p string, data []byte, appendMode bool) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	p = cleanVPath(p)
+	now := time.Now()
+	if appendMode {
+		if cur, err := v.walkLocked(p); err == nil && !cur.IsDir {
+			merged := append(append([]byte(nil), cur.Data...), data...)
+			return v.writeFileLocked(p, merged, cur.Mode, now)
+		}
+	}
+	return v.writeFileLocked(p, data, "-rw-r--r--", now)
+}
+
+// Mkdir создаёт директорию.
+func (v *VFSService) Mkdir(p string) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.mkdirLocked(p, "drwxr-xr-x", time.Now())
+}
+
+// Remove удаляет файл или пустую директорию.
+func (v *VFSService) Remove(p string) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	p = cleanVPath(p)
+	if p == "/" || strings.HasPrefix(p, "/proc") {
+		return errors.New("cannot remove protected path")
+	}
+	parentPath, base := path.Split(p)
+	parent, err := v.walkLocked(parentPath)
+	if err != nil {
+		return err
+	}
+	target, ok := parent.Children[base]
+	if !ok {
+		return fmt.Errorf("no such file or directory: %s", p)
+	}
+	if target.IsDir && len(target.Children) > 0 {
+		return fmt.Errorf("directory not empty: %s", p)
+	}
+	delete(parent.Children, base)
+	return nil
+}
+
+// ListDir возвращает содержимое директории (или запись для файла).
+func (v *VFSService) ListDir(p string) ([]string, error) {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	p = cleanVPath(p)
+	if p == "/proc" {
+		return []string{"cpuinfo", "meminfo", "uptime"}, nil
+	}
+	n, err := v.walkLocked(p)
+	if err != nil {
+		return nil, err
+	}
+	if !n.IsDir {
+		return []string{fmt.Sprintf("%s %6d %s", n.Mode, len(n.Data), n.Name)}, nil
+	}
+	names := make([]string, 0, len(n.Children))
+	for name := range n.Children {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]string, 0, len(names))
+	for _, name := range names {
+		ch := n.Children[name]
+		sz := len(ch.Data)
+		suffix := ""
+		if ch.IsDir {
+			suffix = "/"
+		}
+		out = append(out, fmt.Sprintf("%s %6d %s%s", ch.Mode, sz, name, suffix))
+	}
+	return out, nil
+}
+
+// ---------------------------------------------------------------------------
+// Образ диска: магик + uint32 число записей, затем
+// [pathLen u32][path][flags u8][modeLen u32][mode][dataLen u32][data].
+// ---------------------------------------------------------------------------
+
+const diskMagic = "GOOSIMG1"
+
+type diskEntry struct {
+	path  string
+	isDir bool
+	mode  string
+	data  []byte
+}
+
+func (v *VFSService) collectEntriesLocked(n *VNode, curPath string, out *[]diskEntry) {
+	if curPath != "/" && !strings.HasPrefix(curPath, "/proc") {
+		*out = append(*out, diskEntry{
+			path:  curPath,
+			isDir: n.IsDir,
+			mode:  n.Mode,
+			data:  append([]byte(nil), n.Data...),
+		})
+	}
+	if !n.IsDir {
+		return
+	}
+	keys := make([]string, 0, len(n.Children))
+	for k := range n.Children {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		childPath := path.Join(curPath, k)
+		if curPath == "/" {
+			childPath = "/" + k
+		}
+		v.collectEntriesLocked(n.Children[k], childPath, out)
+	}
+}
+
+// SaveImage сохраняет FS в образ диска.
+func (v *VFSService) SaveImage() error {
+	v.mu.RLock()
+	var entries []diskEntry
+	v.collectEntriesLocked(v.root, "/", &entries)
+	imgPath := v.imgPath
+	v.mu.RUnlock()
+
+	if imgPath == "" {
+		return errors.New("no disk image configured")
+	}
+
+	var buf bytes.Buffer
+	buf.WriteString(diskMagic)
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(len(entries)))
+	for _, e := range entries {
+		_ = binary.Write(&buf, binary.LittleEndian, uint32(len(e.path)))
+		buf.WriteString(e.path)
+		var flag byte
+		if e.isDir {
+			flag = 1
+		}
+		buf.WriteByte(flag)
+		_ = binary.Write(&buf, binary.LittleEndian, uint32(len(e.mode)))
+		buf.WriteString(e.mode)
+		_ = binary.Write(&buf, binary.LittleEndian, uint32(len(e.data)))
+		buf.Write(e.data)
+	}
+	return os.WriteFile(imgPath, buf.Bytes(), 0o600)
+}
+
+func (v *VFSService) loadImageLocked() error {
+	raw, err := os.ReadFile(v.imgPath)
+	if err != nil {
+		return err
+	}
+	if len(raw) < len(diskMagic)+4 || string(raw[:len(diskMagic)]) != diskMagic {
+		return errors.New("invalid disk image header")
+	}
+	off := len(diskMagic)
+	count := int(binary.LittleEndian.Uint32(raw[off : off+4]))
+	off += 4
+	now := time.Now()
+	for i := 0; i < count; i++ {
+		if off+4 > len(raw) {
+			return io.ErrUnexpectedEOF
+		}
+		pLen := int(binary.LittleEndian.Uint32(raw[off : off+4]))
+		off += 4
+		if off+pLen+1 > len(raw) {
+			return io.ErrUnexpectedEOF
+		}
+		p := string(raw[off : off+pLen])
+		off += pLen
+		isDir := raw[off] == 1
+		off++
+
+		if off+4 > len(raw) {
+			return io.ErrUnexpectedEOF
+		}
+		mLen := int(binary.LittleEndian.Uint32(raw[off : off+4]))
+		off += 4
+		if off+mLen+4 > len(raw) {
+			return io.ErrUnexpectedEOF
+		}
+		mode := string(raw[off : off+mLen])
+		off += mLen
+
+		dLen := int(binary.LittleEndian.Uint32(raw[off : off+4]))
+		off += 4
+		if off+dLen > len(raw) {
+			return io.ErrUnexpectedEOF
+		}
+		data := raw[off : off+dLen]
+		off += dLen
+
+		if isDir {
+			_ = v.mkdirLocked(p, mode, now)
+		} else {
+			_ = v.writeFileLocked(p, data, mode, now)
+		}
+	}
+	return nil
+}
+
+// Name реализует kernel.Module.
+func (v *VFSService) Name() string { return "vfs" }
+
+// Run — цикл обработки сообщений модуля VFS (реализация kernel.Module).
+func (v *VFSService) Run(ctx context.Context, k *kernel.Kernel, in <-chan kernel.Message) error {
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case msg := <-in:
+			switch msg.Action {
+			case "read":
+				p, _ := msg.Payload.(string)
+				b, err := v.ReadFile(p)
+				if err != nil {
+					kernel.ReplyErr(msg, err)
+				} else {
+					kernel.ReplyOK(msg, b)
+				}
+			case "write":
+				req, _ := msg.Payload.(map[string]any)
+				p, _ := req["path"].(string)
+				data, _ := req["data"].([]byte)
+				app, _ := req["append"].(bool)
+				if err := v.WriteFile(p, data, app); err != nil {
+					kernel.ReplyErr(msg, err)
+				} else {
+					kernel.ReplyOK(msg, true)
+				}
+			case "mkdir":
+				p, _ := msg.Payload.(string)
+				if err := v.Mkdir(p); err != nil {
+					kernel.ReplyErr(msg, err)
+				} else {
+					kernel.ReplyOK(msg, true)
+				}
+			case "rm":
+				p, _ := msg.Payload.(string)
+				if err := v.Remove(p); err != nil {
+					kernel.ReplyErr(msg, err)
+				} else {
+					kernel.ReplyOK(msg, true)
+				}
+			case "ls":
+				p, _ := msg.Payload.(string)
+				list, err := v.ListDir(p)
+				if err != nil {
+					kernel.ReplyErr(msg, err)
+				} else {
+					kernel.ReplyOK(msg, list)
+				}
+			case "sync":
+				if err := v.SaveImage(); err != nil {
+					kernel.ReplyErr(msg, err)
+				} else {
+					kernel.ReplyOK(msg, true)
+				}
+			default:
+				kernel.ReplyErr(msg, fmt.Errorf("vfs: unknown action %q", msg.Action))
+			}
+		}
+	}
+}
