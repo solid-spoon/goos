@@ -1,0 +1,318 @@
+package shell
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"goos/internal/asm"
+	"goos/internal/kernel"
+	"goos/internal/proc"
+	"goos/internal/tty"
+	"goos/internal/vfs"
+)
+
+// testEnv собирает полноценное окружение: ядро + vfs + proc модули + TTY.
+func testEnv(t *testing.T) (*ShellEnv, func()) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	k := kernel.NewKernel()
+	v := vfs.NewEmpty()
+	v.SetBootTime(time.Now())
+	p := proc.NewProcService()
+	v.SetProcSource(p)
+	k.Register(ctx, v)
+	k.Register(ctx, p)
+
+	tm := tty.NewTTYManager(nil)
+	env := NewEnv(k, v, tm, cancel)
+	sh := &ShellEnv{Env: *env, TTYIdx: 0}
+	return sh, cancel
+}
+
+// eval выполняет строку и возвращает вывод (или текст ошибки).
+func eval(t *testing.T, sh *ShellEnv, line string) string {
+	t.Helper()
+	return sh.EvalAndPrint(context.Background(), line)
+}
+
+func TestShellEchoAndPwd(t *testing.T) {
+	sh, cancel := testEnv(t)
+	defer cancel()
+
+	if out := eval(t, sh, "echo hello world"); out != "hello world\n" {
+		t.Fatalf("echo: %q", out)
+	}
+	if out := eval(t, sh, "pwd"); out != "/home/user\n" {
+		t.Fatalf("pwd: %q", out)
+	}
+}
+
+func TestShellQuotesAndExpansion(t *testing.T) {
+	sh, cancel := testEnv(t)
+	defer cancel()
+
+	// Кавычки: один токен с пробелом.
+	if out := eval(t, sh, `echo "a b" 'c d'`); out != "a b c d\n" {
+		t.Fatalf("quoted echo: %q", out)
+	}
+	// $VAR раскрывается из env консоли.
+	vc := sh.TTY.ActiveConsole()
+	vc.Env["GREETING"] = "hi"
+	if out := eval(t, sh, "echo $GREETING"); out != "hi\n" {
+		t.Fatalf("$VAR: %q", out)
+	}
+	if out := eval(t, sh, "echo ${GREETING}!"); out != "hi!\n" {
+		t.Fatalf("${VAR}: %q", out)
+	}
+	// Неизвестная переменная -> пустая строка.
+	if out := eval(t, sh, "echo [$NOPE]"); out != "[]\n" {
+		t.Fatalf("missing var: %q", out)
+	}
+}
+
+func TestShellVFSViaBus(t *testing.T) {
+	sh, cancel := testEnv(t)
+	defer cancel()
+
+	// mkdir + echo с редиректом + cat — всё через шину.
+	if out := eval(t, sh, "mkdir /home/user/sub"); out != "" {
+		t.Fatalf("mkdir: %q", out)
+	}
+	if out := eval(t, sh, "echo saved-data > /home/user/sub/f.txt"); out != "" {
+		t.Fatalf("redirect should produce no stdout, got %q", out)
+	}
+	if out := eval(t, sh, "cat /home/user/sub/f.txt"); out != "saved-data\n" {
+		t.Fatalf("cat: %q", out)
+	}
+	// ls директории.
+	if out := eval(t, sh, "ls /home/user/sub"); !strings.Contains(out, "f.txt") {
+		t.Fatalf("ls: %q", out)
+	}
+	// cd + pwd.
+	if out := eval(t, sh, "cd /home/user/sub"); out != "" {
+		t.Fatalf("cd: %q", out)
+	}
+	if out := eval(t, sh, "pwd"); out != "/home/user/sub\n" {
+		t.Fatalf("pwd after cd: %q", out)
+	}
+	// cd - (OLDPWD).
+	if out := eval(t, sh, "cd -"); out != "" {
+		t.Fatalf("cd -: %q", out)
+	}
+	if out := eval(t, sh, "pwd"); out != "/home/user\n" {
+		t.Fatalf("pwd after cd -: %q", out)
+	}
+	// Ошибка чтения несуществующего файла через шину.
+	if out := eval(t, sh, "cat /no/such/file"); !strings.Contains(out, "error:") {
+		t.Fatalf("cat missing should error, got %q", out)
+	}
+}
+
+func TestShellGrepPipe(t *testing.T) {
+	sh, cancel := testEnv(t)
+	defer cancel()
+
+	// Многострочный stdin — через файл (echo не интерпретирует \n).
+	if err := sh.VFS.WriteFile("/tmp/lines.txt", []byte("one\ntwo\nthree\n"), false); err != nil {
+		t.Fatalf("seed lines.txt: %v", err)
+	}
+	out := eval(t, sh, "cat /tmp/lines.txt | grep two")
+	if out != "two\n" {
+		t.Fatalf("grep pipe: %q", out)
+	}
+	out = eval(t, sh, "cat /tmp/lines.txt | grep -v two")
+	if out != "one\nthree\n" {
+		t.Fatalf("grep -v pipe: %q", out)
+	}
+}
+
+func TestShellPipeEchoGrep(t *testing.T) {
+	sh, cancel := testEnv(t)
+	defer cancel()
+
+	out := eval(t, sh, "echo hello world | grep hello")
+	if out != "hello world\n" {
+		t.Fatalf("echo | grep: %q", out)
+	}
+	out = eval(t, sh, "echo hello world | grep -v hello")
+	if out != "" {
+		t.Fatalf("grep -v should filter out, got %q", out)
+	}
+}
+
+func TestShellWC(t *testing.T) {
+	sh, cancel := testEnv(t)
+	defer cancel()
+
+	if err := sh.VFS.WriteFile("/tmp/lines.txt", []byte("one\ntwo\nthree\n"), false); err != nil {
+		t.Fatalf("seed lines.txt: %v", err)
+	}
+	// "one\ntwo\nthree\n" = 14 байт, 3 строки, 3 слова.
+	if out := eval(t, sh, "cat /tmp/lines.txt | wc -l"); strings.TrimSpace(out) != "3" {
+		t.Fatalf("wc -l: %q", out)
+	}
+	if out := eval(t, sh, "cat /tmp/lines.txt | wc -w"); strings.TrimSpace(out) != "3" {
+		t.Fatalf("wc -w: %q", out)
+	}
+	if out := eval(t, sh, "cat /tmp/lines.txt | wc -c"); strings.TrimSpace(out) != "14" {
+		t.Fatalf("wc -c: %q", out)
+	}
+	if out := eval(t, sh, "cat /tmp/lines.txt | wc"); strings.TrimSpace(out) != "3 3 14" {
+		t.Fatalf("wc (all): %q", out)
+	}
+	if out := eval(t, sh, "echo ab | wc -c"); strings.TrimSpace(out) != "3" { // "ab\n"
+		t.Fatalf("wc -c echo: %q", out)
+	}
+}
+
+func TestShellAssembleAndRun(t *testing.T) {
+	sh, cancel := testEnv(t)
+	defer cancel()
+
+	// Пишем исходник демо-программы (сумма 1..10 = 55) через vfs (bootstrap),
+	// затем собираем командой asm (через шину) и запускаем run.
+	if err := sh.VFS.WriteFile("/home/user/demo.asm", []byte(SampleDemoASM), false); err != nil {
+		t.Fatalf("seed demo.asm: %v", err)
+	}
+	out := eval(t, sh, "asm /home/user/demo.asm")
+	if !strings.Contains(out, "assembled") || !strings.Contains(out, "demo.bin") {
+		t.Fatalf("asm: %q", out)
+	}
+	// run: VM исполняет программу, вывод "55", процесс reap'ится через шину.
+	out = eval(t, sh, "run /home/user/demo.bin")
+	if !strings.Contains(out, "55") {
+		t.Fatalf("run demo.bin want 55 in output, got %q", out)
+	}
+	if !strings.Contains(out, "[pid") || !strings.Contains(out, "exited]") {
+		t.Fatalf("run should report exit suffix, got %q", out)
+	}
+}
+
+func TestShellRunTrapReportsExitCode(t *testing.T) {
+	sh, cancel := testEnv(t)
+	defer cancel()
+
+	// Программа с trap: LOAD по адресу за пределами RAM.
+	src := "MOV R0, 1\nSTORE R0, 99999999\nHLT\n"
+	bin, err := asm.Assemble(src)
+	if err != nil {
+		t.Fatalf("Assemble: %v", err)
+	}
+	if err := sh.VFS.WriteFile("/home/user/trap.bin", bin, false); err != nil {
+		t.Fatalf("seed trap.bin: %v", err)
+	}
+	out := eval(t, sh, "run /home/user/trap.bin")
+	// Трап: exit=1 (ExitTrap), в выводе — упоминание trap.
+	if !strings.Contains(out, "exit=1") {
+		t.Fatalf("run trap.bin want exit=1, got %q", out)
+	}
+	if !strings.Contains(out, "trap") {
+		t.Fatalf("run trap.bin should surface trap text, got %q", out)
+	}
+}
+
+func TestShellUnknownCommand(t *testing.T) {
+	sh, cancel := testEnv(t)
+	defer cancel()
+	if out := eval(t, sh, "nosuchcmd"); !strings.Contains(out, "command not found") {
+		t.Fatalf("unknown command: %q", out)
+	}
+}
+
+func TestShellPsThroughBus(t *testing.T) {
+	sh, cancel := testEnv(t)
+	defer cancel()
+
+	// ps — через шину: есть заголовок и (возможно) процессы.
+	out := eval(t, sh, "ps")
+	if !strings.Contains(out, "PID") || !strings.Contains(out, "NAME") {
+		t.Fatalf("ps header missing: %q", out)
+	}
+	// spawn через шелл невозможно напрямую, но proc-модуль жив:
+	// top тоже работает через ту же шину.
+	if out := eval(t, sh, "top"); !strings.Contains(out, "GoOS TOP") {
+		t.Fatalf("top: %q", out)
+	}
+}
+
+func TestShellHistoryAndUptime(t *testing.T) {
+	sh, cancel := testEnv(t)
+	defer cancel()
+
+	// history: EvalAndPrint добавляет команды в историю консоли.
+	eval(t, sh, "pwd")
+	eval(t, sh, "echo hi")
+	out := eval(t, sh, "history")
+	if !strings.Contains(out, "pwd") || !strings.Contains(out, "echo hi") {
+		t.Fatalf("history should list previous commands, got %q", out)
+	}
+	// uptime через /proc/uptime.
+	if out := eval(t, sh, "uptime"); !strings.Contains(out, ".") {
+		t.Fatalf("uptime should print seconds, got %q", out)
+	}
+}
+
+func TestShellReapCommand(t *testing.T) {
+	sh, cancel := testEnv(t)
+	defer cancel()
+	// reap через шину (reapall): без зомби — "reaped 0".
+	out := eval(t, sh, "reap")
+	if !strings.Contains(out, "reaped 0") {
+		t.Fatalf("reap: %q", out)
+	}
+}
+
+func TestShellRedirectAppend(t *testing.T) {
+	sh, cancel := testEnv(t)
+	defer cancel()
+
+	eval(t, sh, "echo first > /home/user/log.txt")
+	eval(t, sh, "echo second >> /home/user/log.txt")
+	out := eval(t, sh, "cat /home/user/log.txt")
+	if out != "first\nsecond\n" {
+		t.Fatalf("append redirect: %q", out)
+	}
+}
+
+func TestShellEvalPipelineError(t *testing.T) {
+	sh, cancel := testEnv(t)
+	defer cancel()
+	if _, err := sh.EvalLine(context.Background(), `echo "unclosed`); err != ErrUnclosedQuote {
+		t.Fatalf("unclosed quote: got %v", err)
+	}
+}
+
+func TestShellBackgroundEcho(t *testing.T) {
+	sh, cancel := testEnv(t)
+	defer cancel()
+	// Фоновая команда — не блокирует, вывод "[bg] started".
+	out := eval(t, sh, "echo bg-test &")
+	if out != "[bg] started\n" {
+		t.Fatalf("bg echo: %q", out)
+	}
+}
+
+func TestShellRunTimeout(t *testing.T) {
+	sh, cancel := testEnv(t)
+	defer cancel()
+
+	// Бесконечный цикл JMP 0: run должен убить по таймауту и вернуть ошибку.
+	bin, err := asm.Assemble("loop:\nJMP loop\n")
+	if err != nil {
+		t.Fatalf("Assemble: %v", err)
+	}
+	if err := sh.VFS.WriteFile("/home/user/loop.bin", bin, false); err != nil {
+		t.Fatalf("seed loop.bin: %v", err)
+	}
+	start := time.Now()
+	out := eval(t, sh, "run /home/user/loop.bin")
+	elapsed := time.Since(start)
+	if !strings.Contains(out, "timeout") {
+		t.Fatalf("run loop.bin should time out, got %q", out)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("timeout took too long: %v", elapsed)
+	}
+}

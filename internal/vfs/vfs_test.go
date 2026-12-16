@@ -1,0 +1,315 @@
+package vfs
+
+import (
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+// fakeProc — заглушка источника /proc/meminfo.
+type fakeProc struct{ n int }
+
+func (f fakeProc) ProcCount() int { return f.n }
+
+func TestCRUDRoundTrip(t *testing.T) {
+	v := NewEmpty()
+
+	if err := v.WriteFile("/home/user/a.txt", []byte("hello"), false); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	b, err := v.ReadFile("/home/user/a.txt")
+	if err != nil || string(b) != "hello" {
+		t.Fatalf("ReadFile want 'hello', got %q err=%v", b, err)
+	}
+
+	// Перезапись.
+	if err := v.WriteFile("/home/user/a.txt", []byte("bye"), false); err != nil {
+		t.Fatalf("overwrite: %v", err)
+	}
+	b, _ = v.ReadFile("/home/user/a.txt")
+	if string(b) != "bye" {
+		t.Fatalf("after overwrite want 'bye', got %q", b)
+	}
+
+	// Append.
+	if err := v.WriteFile("/home/user/a.txt", []byte("!"), true); err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	b, _ = v.ReadFile("/home/user/a.txt")
+	if string(b) != "bye!" {
+		t.Fatalf("after append want 'bye!', got %q", b)
+	}
+
+	if err := v.Mkdir("/home/user/dir"); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	if err := v.WriteFile("/home/user/dir/b.txt", []byte("world"), false); err != nil {
+		t.Fatalf("WriteFile nested: %v", err)
+	}
+	b, err = v.ReadFile("/home/user/dir/b.txt")
+	if err != nil || string(b) != "world" {
+		t.Fatalf("nested read want 'world', got %q err=%v", b, err)
+	}
+
+	if err := v.Remove("/home/user/a.txt"); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	if _, err := v.ReadFile("/home/user/a.txt"); err == nil {
+		t.Fatal("ReadFile after Remove should fail")
+	}
+}
+
+func TestListDir(t *testing.T) {
+	v := NewEmpty()
+	_ = v.WriteFile("/home/user/x.txt", []byte("1"), false)
+	_ = v.WriteFile("/home/user/y.txt", []byte("2"), false)
+
+	entries, err := v.ListDir("/home/user")
+	if err != nil {
+		t.Fatalf("ListDir: %v", err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("want 2 entries, got %d: %v", len(entries), entries)
+	}
+	// Сортировка по имени.
+	if !strings.Contains(entries[0], "x.txt") || !strings.Contains(entries[1], "y.txt") {
+		t.Fatalf("entries not sorted: %v", entries)
+	}
+
+	// ListDir файла — одна запись с размером.
+	one, err := v.ListDir("/home/user/x.txt")
+	if err != nil || len(one) != 1 || !strings.Contains(one[0], "x.txt") {
+		t.Fatalf("ListDir(file) want 1 entry, got %v err=%v", one, err)
+	}
+
+	// Корень содержит системные каталоги.
+	root, err := v.ListDir("/")
+	if err != nil {
+		t.Fatalf("ListDir(/): %v", err)
+	}
+	found := false
+	for _, e := range root {
+		if strings.Contains(e, "home/") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("root listing should contain home/, got %v", root)
+	}
+}
+
+func TestListDirMissing(t *testing.T) {
+	v := NewEmpty()
+	if _, err := v.ListDir("/no/such/dir"); err == nil {
+		t.Fatal("ListDir on missing path should error")
+	}
+}
+
+func TestProcFiles(t *testing.T) {
+	v := NewEmpty()
+	v.SetBootTime(time.Now().Add(-time.Second))
+	v.SetProcSource(fakeProc{n: 3})
+
+	up, err := v.ReadFile("/proc/uptime")
+	if err != nil {
+		t.Fatalf("/proc/uptime: %v", err)
+	}
+	f, err := strconv.ParseFloat(strings.TrimSpace(string(up)), 64)
+	if err != nil || f < 0 {
+		t.Fatalf("uptime should be a float >= 0, got %q err=%v", up, err)
+	}
+
+	cpu, err := v.ReadFile("/proc/cpuinfo")
+	if err != nil || !strings.Contains(string(cpu), "goos-virtual-8reg") {
+		t.Fatalf("/proc/cpuinfo wrong: %q err=%v", cpu, err)
+	}
+
+	mem, err := v.ReadFile("/proc/meminfo")
+	if err != nil {
+		t.Fatalf("/proc/meminfo: %v", err)
+	}
+	// 3 procs * 64 КБ = 192 КБ.
+	if !strings.Contains(string(mem), "192 kB") || !strings.Contains(string(mem), "3 procs") {
+		t.Fatalf("/proc/meminfo want 192 kB / 3 procs, got %q", mem)
+	}
+
+	// /proc только для чтения.
+	if err := v.WriteFile("/proc/x", []byte("y"), false); err == nil {
+		t.Fatal("write to /proc should fail")
+	}
+	// Удаление защищённых путей.
+	if err := v.Remove("/"); err == nil {
+		t.Fatal("remove / should fail")
+	}
+	if err := v.Remove("/proc/uptime"); err == nil {
+		t.Fatal("remove /proc/* should fail")
+	}
+}
+
+func TestProtectedAndErrors(t *testing.T) {
+	v := NewEmpty()
+
+	if _, err := v.ReadFile("/no/such/file"); err == nil {
+		t.Fatal("ReadFile missing should error")
+	}
+	if _, err := v.ReadFile("/etc"); err == nil {
+		t.Fatal("ReadFile on directory should error")
+	}
+	// Удаление непустой директории.
+	if err := v.Remove("/etc"); err == nil || !strings.Contains(err.Error(), "not empty") {
+		t.Fatalf("remove non-empty dir should error, got %v", err)
+	}
+	// Mkdir не рекурсивен: родитель должен существовать.
+	if err := v.Mkdir("/tmp/a/b"); err == nil {
+		t.Fatal("Mkdir with missing parent should error")
+	}
+	// Повторный Mkdir — idempotent.
+	if err := v.Mkdir("/tmp/a"); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	if err := v.Mkdir("/tmp/a"); err != nil {
+		t.Fatalf("Mkdir existing should be idempotent: %v", err)
+	}
+	// Удаление пустой директории.
+	if err := v.Remove("/tmp/a"); err != nil {
+		t.Fatalf("Remove empty dir: %v", err)
+	}
+}
+
+func TestPersistenceRoundTrip(t *testing.T) {
+	img := filepath.Join(t.TempDir(), "disk.img")
+	v, err := NewVFSService(img)
+	if err != nil {
+		t.Fatalf("NewVFSService (fresh): %v", err)
+	}
+	_ = v.WriteFile("/home/user/a.txt", []byte("hello"), false)
+	_ = v.Mkdir("/home/user/dir")
+	_ = v.WriteFile("/home/user/dir/b.txt", []byte("world"), false)
+	_ = v.WriteFile("/etc/custom", []byte("cfg"), false)
+	if err := v.SaveImage(); err != nil {
+		t.Fatalf("SaveImage: %v", err)
+	}
+
+	v2, err := NewVFSService(img)
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	b, err := v2.ReadFile("/home/user/a.txt")
+	if err != nil || string(b) != "hello" {
+		t.Fatalf("reload a.txt want 'hello', got %q err=%v", b, err)
+	}
+	b, err = v2.ReadFile("/home/user/dir/b.txt")
+	if err != nil || string(b) != "world" {
+		t.Fatalf("reload dir/b.txt want 'world', got %q err=%v", b, err)
+	}
+	b, err = v2.ReadFile("/etc/custom")
+	if err != nil || string(b) != "cfg" {
+		t.Fatalf("reload /etc/custom want 'cfg', got %q err=%v", b, err)
+	}
+	// /proc не персистится, но регенерируется.
+	if _, err := v2.ReadFile("/proc/cpuinfo"); err != nil {
+		t.Fatalf("/proc/cpuinfo after reload: %v", err)
+	}
+	// Системные каталоги персистятся.
+	if _, err := v2.ListDir("/home/user"); err != nil {
+		t.Fatalf("ListDir after reload: %v", err)
+	}
+}
+
+func TestCorruptImageRenamedAndReported(t *testing.T) {
+	dir := t.TempDir()
+	img := filepath.Join(dir, "disk.img")
+	if err := os.WriteFile(img, []byte("THIS IS NOT A VALID GOOS IMAGE"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	v, err := NewVFSService(img)
+	if err == nil {
+		t.Fatal("corrupt image must return an error")
+	}
+	if !strings.Contains(err.Error(), "corrupt disk image") {
+		t.Fatalf("error should mention corrupt image: %v", err)
+	}
+	// Оригинал переименован в .corrupt, а не затёрт.
+	if _, statErr := os.Stat(img); !errors.Is(statErr, fs.ErrNotExist) {
+		t.Fatalf("corrupt image should be renamed away, stat err=%v", statErr)
+	}
+	if _, statErr := os.Stat(img + ".corrupt"); statErr != nil {
+		t.Fatalf("backup .corrupt must exist: %v", statErr)
+	}
+	// Сервис при этом работает в memory-режиме.
+	if err := v.WriteFile("/tmp/keep.txt", []byte("data"), false); err != nil {
+		t.Fatalf("VFS should still work after corrupt image: %v", err)
+	}
+	if b, err := v.ReadFile("/tmp/keep.txt"); err != nil || string(b) != "data" {
+		t.Fatalf("read after corrupt load: %q err=%v", b, err)
+	}
+	// Повторное создание: .img больше нет — пустая FS без ошибки.
+	v2, err := NewVFSService(img)
+	if err != nil {
+		t.Fatalf("second NewVFSService after rename should not error: %v", err)
+	}
+	if v2.LoadError() != nil {
+		t.Fatalf("LoadError should be nil: %v", v2.LoadError())
+	}
+}
+
+func TestTruncatedHeaderImage(t *testing.T) {
+	dir := t.TempDir()
+	img := filepath.Join(dir, "disk.img")
+	// Валидная магия, но обрезанное тело (count=5, записей нет).
+	if err := os.WriteFile(img, append([]byte("GOOSIMG1"), 5, 0, 0, 0), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := NewVFSService(img)
+	if err == nil {
+		t.Fatal("truncated image must return error")
+	}
+	if _, statErr := os.Stat(img + ".corrupt"); statErr != nil {
+		t.Fatalf("truncated image should be backed up: %v", statErr)
+	}
+}
+
+func TestValidImageNotRenamed(t *testing.T) {
+	dir := t.TempDir()
+	img := filepath.Join(dir, "disk.img")
+	v, err := NewVFSService(img)
+	if err != nil {
+		t.Fatalf("fresh: %v", err)
+	}
+	_ = v.WriteFile("/home/user/ok.txt", []byte("fine"), false)
+	if err := v.SaveImage(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewVFSService(img); err != nil {
+		t.Fatalf("reload valid image: %v", err)
+	}
+	if _, err := os.Stat(img + ".corrupt"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("valid image must NOT be renamed: %v", err)
+	}
+}
+
+func TestSaveImageWithoutPath(t *testing.T) {
+	v := NewEmpty()
+	if err := v.SaveImage(); err == nil {
+		t.Fatal("SaveImage without imgPath should error")
+	}
+}
+
+func TestInitSamplePrograms(t *testing.T) {
+	v := NewEmpty()
+	v.InitSamplePrograms("MOV R0, 1\nHLT\n", []byte{1, 2, 3})
+	b, err := v.ReadFile("/home/user/demo.asm")
+	if err != nil || string(b) != "MOV R0, 1\nHLT\n" {
+		t.Fatalf("demo.asm: %q err=%v", b, err)
+	}
+	b, err = v.ReadFile("/bin/sum10.bin")
+	if err != nil || len(b) != 3 {
+		t.Fatalf("sum10.bin: %v err=%v", b, err)
+	}
+}
