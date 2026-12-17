@@ -181,6 +181,39 @@ func TestProtectedAndErrors(t *testing.T) {
 	}
 }
 
+func TestProcoutNameIsNotProtectedProcPath(t *testing.T) {
+	img := filepath.Join(t.TempDir(), "disk.img")
+	v, err := NewVFSService(img)
+	if err != nil {
+		t.Fatalf("NewVFSService: %v", err)
+	}
+	// A top-level file whose name merely starts with /proc is a normal user path.
+	if err := v.WriteFile("/procout", []byte("keep"), false); err != nil {
+		t.Fatalf("write /procout: %v", err)
+	}
+	if err := v.SaveImage(); err != nil {
+		t.Fatalf("SaveImage: %v", err)
+	}
+	v2, err := NewVFSService(img)
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	b, err := v2.ReadFile("/procout")
+	if err != nil || string(b) != "keep" {
+		t.Fatalf("/procout should persist, got %q err=%v", b, err)
+	}
+	if err := v2.Remove("/procout"); err != nil {
+		t.Fatalf("remove /procout: %v", err)
+	}
+	// The real /proc tree remains protected.
+	if err := v2.WriteFile("/proc/new", []byte("x"), false); err == nil {
+		t.Fatal("write under /proc should fail")
+	}
+	if err := v2.Remove("/proc/uptime"); err == nil {
+		t.Fatal("remove under /proc should fail")
+	}
+}
+
 func TestPersistenceRoundTrip(t *testing.T) {
 	img := filepath.Join(t.TempDir(), "disk.img")
 	v, err := NewVFSService(img)

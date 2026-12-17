@@ -71,6 +71,34 @@ func TestRunREPLDoesNotEchoInputTwice(t *testing.T) {
 	}
 }
 
+func TestRunREPLMiniEditorHandlesCRAndSaveErrors(t *testing.T) {
+	sh, cancel := testEnv(t)
+	defer cancel()
+
+	if err := sh.VFS.WriteFile("/home/user/notes.txt", []byte("first\n"), false); err != nil {
+		t.Fatalf("seed notes.txt: %v", err)
+	}
+	// Use CR line endings, matching raw terminal input where Enter sends '\r'.
+	RunREPL(context.Background(), sh, bufio.NewReader(strings.NewReader(
+		"edit /home/user/notes.txt\rsecond line\r:w\r:q\r")))
+	b, err := sh.VFS.ReadFile("/home/user/notes.txt")
+	if err != nil || string(b) != "first\nsecond line\n" {
+		t.Fatalf("editor save want %q, got %q err=%v", "first\nsecond line\n", b, err)
+	}
+	if got := sh.TTY.Console(0).Buf.String(); !strings.Contains(got, "saved") || !strings.Contains(got, "exit editor") {
+		t.Fatalf("editor console output: %q", got)
+	}
+
+	// Save failures must be reported and keep the editor open.
+	sh2, cancel2 := testEnv(t)
+	defer cancel2()
+	RunREPL(context.Background(), sh2, bufio.NewReader(strings.NewReader(
+		"edit /proc/nope\r:w\r:q\r")))
+	if got := sh2.TTY.Console(0).Buf.String(); !strings.Contains(got, "error: /proc is read-only") || !strings.Contains(got, "exit editor") {
+		t.Fatalf("editor save error should be reported: %q", got)
+	}
+}
+
 func TestShellClearCommand(t *testing.T) {
 	sh, cancel := testEnv(t)
 	defer cancel()
@@ -140,6 +168,13 @@ func TestShellVFSViaBus(t *testing.T) {
 	}
 	if out := eval(t, sh, "pwd"); out != "/home/user/sub\n" {
 		t.Fatalf("pwd after cd: %q", out)
+	}
+	// cd must reject regular files and leave the working directory unchanged.
+	if out := eval(t, sh, "cd /home/user/sub/f.txt"); !strings.Contains(out, "not a directory") {
+		t.Fatalf("cd to file should fail, got %q", out)
+	}
+	if out := eval(t, sh, "pwd"); out != "/home/user/sub\n" {
+		t.Fatalf("pwd after failed cd: %q", out)
 	}
 	// cd - (OLDPWD).
 	if out := eval(t, sh, "cd -"); out != "" {

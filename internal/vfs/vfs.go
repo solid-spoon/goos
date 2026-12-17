@@ -151,6 +151,11 @@ func cleanVPath(p string) string {
 	return path.Clean(p)
 }
 
+// isProcPath reports whether p is /proc or a path inside it.
+func isProcPath(p string) bool {
+	return p == "/proc" || strings.HasPrefix(p, "/proc/")
+}
+
 func (v *VFSService) walkLocked(p string) (*VNode, error) {
 	p = cleanVPath(p)
 	if p == "/" {
@@ -198,7 +203,7 @@ func (v *VFSService) mkdirLocked(p, mode string, now time.Time) error {
 
 func (v *VFSService) writeFileLocked(p string, data []byte, mode string, now time.Time) error {
 	p = cleanVPath(p)
-	if strings.HasPrefix(p, "/proc") {
+	if isProcPath(p) {
 		return errors.New("/proc is read-only")
 	}
 	parentPath, base := path.Split(p)
@@ -296,7 +301,7 @@ func (v *VFSService) Remove(p string) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	p = cleanVPath(p)
-	if p == "/" || strings.HasPrefix(p, "/proc") {
+	if p == "/" || isProcPath(p) {
 		return errors.New("cannot remove protected path")
 	}
 	parentPath, base := path.Split(p)
@@ -313,6 +318,17 @@ func (v *VFSService) Remove(p string) error {
 	}
 	delete(parent.Children, base)
 	return nil
+}
+
+// IsDir reports whether p exists and is a directory.
+func (v *VFSService) IsDir(p string) (bool, error) {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	n, err := v.walkLocked(cleanVPath(p))
+	if err != nil {
+		return false, err
+	}
+	return n.IsDir, nil
 }
 
 // ListDir returns directory contents or a single entry for a file.
@@ -363,7 +379,7 @@ type diskEntry struct {
 }
 
 func (v *VFSService) collectEntriesLocked(n *VNode, curPath string, out *[]diskEntry) {
-	if curPath != "/" && !strings.HasPrefix(curPath, "/proc") {
+	if curPath != "/" && !isProcPath(curPath) {
 		*out = append(*out, diskEntry{
 			path:  curPath,
 			isDir: n.IsDir,
@@ -554,6 +570,14 @@ func (v *VFSService) Run(ctx context.Context, k *kernel.Kernel, in <-chan kernel
 					kernel.ReplyErr(msg, err)
 				} else {
 					kernel.ReplyOK(msg, list)
+				}
+			case "isdir":
+				p, _ := msg.Payload.(string)
+				isDir, err := v.IsDir(p)
+				if err != nil {
+					kernel.ReplyErr(msg, err)
+				} else {
+					kernel.ReplyOK(msg, isDir)
 				}
 			case "sync":
 				if err := v.SaveImage(); err != nil {

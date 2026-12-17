@@ -240,8 +240,12 @@ func (s *ShellEnv) execStage(ctx context.Context, cmd Command, stdin string, vc 
 			}
 		}
 		target = resolvePath(vc.Cwd, target)
-		if _, err := s.callVFS(ctx, "ls", target); err != nil {
+		rep, err := s.callVFS(ctx, "isdir", target)
+		if err != nil {
 			return "", err
+		}
+		if isDir, _ := rep.(bool); !isDir {
+			return "", fmt.Errorf("cd: not a directory: %s", target)
 		}
 		vc.Env["OLDPWD"] = vc.Cwd
 		vc.Cwd = target
@@ -794,7 +798,8 @@ func readEditedLinePrompt(reader *bufio.Reader, sh *ShellEnv, idx int, vc *tty.V
 // runMiniEditor is a simple line editor for the VFS (:w, :q, :wq).
 // Reads and writes use the kernel bus (Call), like other shell operations.
 func runMiniEditor(ctx context.Context, sh *ShellEnv, filePath string, reader *bufio.Reader) {
-	vc := sh.activeConsole()
+	idx := sh.TTY.ActiveIndex()
+	vc := sh.TTY.Console(idx)
 	fullPath := resolvePath(vc.Cwd, filePath)
 	curBytes, _ := sh.vfsRead(ctx, fullPath)
 	lines := strings.Split(string(curBytes), "\n")
@@ -802,33 +807,54 @@ func runMiniEditor(ctx context.Context, sh *ShellEnv, filePath string, reader *b
 		lines = lines[:len(lines)-1]
 	}
 
-	sh.TTY.ClearConsole(sh.TTY.ActiveIndex())
-	sh.TTY.WriteConsole(sh.TTY.ActiveIndex(), fmt.Sprintf("--- EDIT %s (:w save, :q quit, :wq save&quit) ---\n", fullPath))
+	sh.TTY.ClearConsole(idx)
+	sh.TTY.WriteConsole(idx, fmt.Sprintf("--- EDIT %s (:w save, :q quit, :wq save&quit) ---\n", fullPath))
 	for i, l := range lines {
-		sh.TTY.WriteConsole(sh.TTY.ActiveIndex(), fmt.Sprintf("%2d| %s\n", i+1, l))
+		sh.TTY.WriteConsole(idx, fmt.Sprintf("%2d| %s\n", i+1, l))
+	}
+	const prompt = "edit> "
+	writeFile := func() error {
+		return sh.callVFSWrite(ctx, fullPath, []byte(strings.Join(lines, "\n")+"\n"), false)
 	}
 
 	for {
-		sh.TTY.WriteConsole(sh.TTY.ActiveIndex(), "edit> ")
-		raw, err := reader.ReadString('\n')
-		if err != nil {
+		if ctx.Err() != nil || sh.TTY.ActiveIndex() != idx {
 			return
 		}
-		cmdLine := strings.TrimRight(raw, "\r\n")
+		sh.TTY.WriteConsole(idx, prompt)
+		cmdLine, err := readEditedLinePrompt(reader, sh, idx, vc, prompt)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				sh.TTY.CommitConsoleBuffer(idx, "\n")
+				sh.TTY.WriteHost("\n")
+			}
+			return
+		}
+		if sh.TTY.ActiveIndex() != idx {
+			return
+		}
+		sh.TTY.CommitConsoleBuffer(idx, cmdLine+"\n")
+		sh.TTY.WriteHost("\n")
 		switch cmdLine {
 		case ":q":
-			sh.TTY.WriteConsole(sh.TTY.ActiveIndex(), "exit editor\n")
+			sh.TTY.WriteConsole(idx, "exit editor\n")
 			return
 		case ":w":
-			_ = sh.callVFSWrite(ctx, fullPath, []byte(strings.Join(lines, "\n")+"\n"), false)
-			sh.TTY.WriteConsole(sh.TTY.ActiveIndex(), "saved\n")
+			if err := writeFile(); err != nil {
+				sh.TTY.WriteConsole(idx, fmt.Sprintf("error: %v\n", err))
+				continue
+			}
+			sh.TTY.WriteConsole(idx, "saved\n")
 		case ":wq":
-			_ = sh.callVFSWrite(ctx, fullPath, []byte(strings.Join(lines, "\n")+"\n"), false)
-			sh.TTY.WriteConsole(sh.TTY.ActiveIndex(), "saved & exit\n")
+			if err := writeFile(); err != nil {
+				sh.TTY.WriteConsole(idx, fmt.Sprintf("error: %v\n", err))
+				continue
+			}
+			sh.TTY.WriteConsole(idx, "saved & exit\n")
 			return
 		default:
 			lines = append(lines, cmdLine)
-			sh.TTY.WriteConsole(sh.TTY.ActiveIndex(), fmt.Sprintf("  +%d: %s\n", len(lines), cmdLine))
+			sh.TTY.WriteConsole(idx, fmt.Sprintf("  +%d: %s\n", len(lines), cmdLine))
 		}
 	}
 }

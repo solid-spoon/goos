@@ -55,6 +55,8 @@ filesystem and process operations use `kernel.Call` and `kernel.Cast`.
 
 | Command | Description |
 |---------|-------------|
+| `help` | List available commands |
+| `clear` | Clear the active console |
 | `echo <text>` | Print text |
 | `pwd` | Print the working directory |
 | `cd <dir>` / `cd -` | Change directory |
@@ -71,8 +73,10 @@ filesystem and process operations use `kernel.Call` and `kernel.Cast`.
 | `trace <file> [steps]` | Execute a `.bin` file and print an instruction trace |
 | `debug <file>` | Open the interactive VM debugger (REPL only) |
 | `run <file>` | Execute an assembled program |
+| `edit <file>` | Open the line-oriented text editor |
 | `ps` / `top` | Show processes / live process view |
 | `jobs` | List background shell pipelines |
+| `kill <pid>` | Terminate a process |
 | `grep [-v] <pat>` | Filter lines |
 | `wc [-l \| -w \| -c]` | Count lines, words or bytes |
 | `history` | Show command history |
@@ -111,6 +115,7 @@ The interactive debugger (`debug prog.bin`) supports `step [n]`, `continue [limi
 Run the checks used in CI:
 
 ```sh
+gofmt -l .
 go vet ./...
 go build ./...
 go test -race ./...
