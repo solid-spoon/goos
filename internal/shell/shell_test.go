@@ -328,6 +328,70 @@ func TestShellEvalPipelineError(t *testing.T) {
 	}
 }
 
+func TestShellDisasmAndTrace(t *testing.T) {
+	sh, cancel := testEnv(t)
+	defer cancel()
+
+	bin, err := asm.Assemble("MOV R0, 42\nSYSCALL 1\nSYSCALL 3\nHLT\n")
+	if err != nil {
+		t.Fatalf("Assemble: %v", err)
+	}
+	if err := sh.VFS.WriteFile("/home/user/p.bin", bin, false); err != nil {
+		t.Fatalf("seed p.bin: %v", err)
+	}
+	out := eval(t, sh, "disasm /home/user/p.bin")
+	if !strings.Contains(out, "0000:  MOV R0, 42") || !strings.Contains(out, "SYSCALL 1") {
+		t.Fatalf("disasm: %q", out)
+	}
+	out = eval(t, sh, "trace /home/user/p.bin 10")
+	if !strings.Contains(out, "MOV R0, 42") || !strings.Contains(out, "halted (exit code 42)") {
+		t.Fatalf("trace: %q", out)
+	}
+	if out := eval(t, sh, "trace /home/user/p.bin 0"); !strings.Contains(out, "error:") {
+		t.Fatalf("trace with zero steps should error, got %q", out)
+	}
+}
+
+func TestShellDebugREPL(t *testing.T) {
+	sh, cancel := testEnv(t)
+	defer cancel()
+
+	bin, err := asm.Assemble("MOV R0, 42\nSYSCALL 1\nSYSCALL 3\nHLT\n")
+	if err != nil {
+		t.Fatalf("Assemble: %v", err)
+	}
+	if err := sh.VFS.WriteFile("/home/user/prog.bin", bin, false); err != nil {
+		t.Fatalf("seed prog.bin: %v", err)
+	}
+	script := strings.Join([]string{
+		"debug /home/user/prog.bin",
+		"break 9",
+		"continue",
+		"regs",
+		"step",
+		"mem 0 4",
+		"disasm 0 2",
+		"quit",
+	}, "\n") + "\n"
+	RunREPL(context.Background(), sh, bufio.NewReader(strings.NewReader(script)))
+
+	got := sh.TTY.Console(0).Buf.String()
+	wants := []string{
+		"--- DEBUG /home/user/prog.bin",
+		"(dbg) ",
+		"breakpoint at 0x0009",
+		"R0=42",
+		`out: "42\n"`,
+		"0000: 02 00 00 00",
+		"0009:  SYSCALL 1",
+	}
+	for _, want := range wants {
+		if !strings.Contains(got, want) {
+			t.Fatalf("console missing %q:\n%s", want, got)
+		}
+	}
+}
+
 func TestShellBackgroundEcho(t *testing.T) {
 	sh, cancel := testEnv(t)
 	defer cancel()

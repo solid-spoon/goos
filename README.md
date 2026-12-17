@@ -43,8 +43,9 @@ filesystem and process operations use `kernel.Call` and `kernel.Cast`.
 | Package | Responsibility |
 |---------|----------------|
 | `internal/kernel` | Message bus, module supervision and event pub/sub |
-| `internal/vm` | Virtual CPU with 8 registers, 64 KiB RAM and 17 opcodes |
-| `internal/asm` | Two-pass assembler with label support |
+| `internal/vm` | Virtual CPU with 8 registers, 64 KiB RAM, 19 opcodes and syscalls |
+| `internal/asm` | Two-pass assembler with labels, CALL/RET, data directives and disassembler |
+| `internal/dbg` | Interactive VM debugger with breakpoints, memory dump and tracing |
 | `internal/vfs` | In-memory filesystem, `/proc` files and disk-image persistence |
 | `internal/proc` | Process table, round-robin scheduler and zombie cleanup |
 | `internal/tty` | Three virtual consoles and host terminal handling |
@@ -66,6 +67,9 @@ filesystem and process operations use `kernel.Call` and `kernel.Cast`.
 | `cmd1 \| cmd2` | Pipe output between commands |
 | `cmd &` | Run a command in the background |
 | `asm <file>` | Assemble source to `.bin` |
+| `disasm <file>` | Disassemble a GoOS `.bin` file |
+| `trace <file> [steps]` | Execute a `.bin` file and print an instruction trace |
+| `debug <file>` | Open the interactive VM debugger (REPL only) |
 | `run <file>` | Execute an assembled program |
 | `ps` / `top` | Show processes / live process view |
 | `jobs` | List background shell pipelines |
@@ -77,6 +81,30 @@ filesystem and process operations use `kernel.Call` and `kernel.Cast`.
 | `uptime` | Show system uptime |
 | `sync` | Save the virtual disk image |
 | `shutdown` | Save and exit |
+
+## VM, assembly and debugger
+
+Each process has 8 32-bit registers (`R0..R7`), 64 KiB of RAM, a downward-growing
+stack at the top of RAM, and `ZF`/`CF` flags. Instructions include `MOV`, `LOAD`,
+`STORE`, `ADD`, `SUB`, `MUL`, `CMP`, `JMP`, `JE`, `JNE`, `CALL`, `RET`, `PUSH`,
+`POP`, `SYSCALL` and `HLT`. `CALL` pushes the return address onto the stack and
+`RET` pops it.
+
+Data directives `.byte`, `.word`, `.ascii`, `.asciz` and `.space` append data after
+the code. Labels resolve to absolute RAM addresses, so a program can load a data
+address with `MOV R0, msg` before calling `SYSCALL 4`.
+
+| System call | Effect |
+|-------------|--------|
+| `SYSCALL 1` | Print `R0` as a decimal number followed by a newline |
+| `SYSCALL 2` | Print `R0` as a single character |
+| `SYSCALL 3` | Exit the process with `R0` as its exit code |
+| `SYSCALL 4` | Print the NUL-terminated string at RAM address `R0` |
+| `SYSCALL 5` | Yield the remaining quantum to the scheduler |
+
+The interactive debugger (`debug prog.bin`) supports `step [n]`, `continue [limit]`,
+`break <addr>`, `unbreak <addr>`, `regs`, `mem <addr> [len]`, `disasm [addr] [count]`,
+`help` and `quit`.
 
 ## Development
 

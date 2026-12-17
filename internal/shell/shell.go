@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/solid-spoon/goos/internal/asm"
+	"github.com/solid-spoon/goos/internal/dbg"
 	"github.com/solid-spoon/goos/internal/kernel"
 	"github.com/solid-spoon/goos/internal/proc"
 	"github.com/solid-spoon/goos/internal/tty"
@@ -219,7 +220,7 @@ func (s *ShellEnv) execStage(ctx context.Context, cmd Command, stdin string, vc 
 	var stdout strings.Builder
 	switch cmd.Name {
 	case "help":
-		stdout.WriteString("Commands: help clear ls cd pwd mkdir cat echo rm cp ps kill jobs asm run top sync edit shutdown\n")
+		stdout.WriteString("Commands: help clear ls cd pwd mkdir cat echo rm cp ps kill jobs asm disasm trace debug run top sync edit shutdown\n")
 		stdout.WriteString("Features: pipes (|), redirect (> >>), background (&), Alt+1..3 virtual consoles\n")
 		stdout.WriteString("Extras: grep [-v] pat, wc [-l|-w|-c], history, fg <pid>, reap, uptime\n")
 	case "clear":
@@ -396,6 +397,48 @@ func (s *ShellEnv) execStage(ctx context.Context, cmd Command, stdin string, vc 
 			return "", err
 		}
 		stdout.WriteString(fmt.Sprintf("assembled %s -> %s (%d bytes)\n", inPath, outPath, len(bin)))
+	case "disasm":
+		if len(cmd.Args) < 1 {
+			return "", errors.New("disasm: usage disasm <file.bin>")
+		}
+		binPath := resolvePath(vc.Cwd, cmd.Args[0])
+		rawBin, err := s.vfsRead(ctx, binPath)
+		if err != nil {
+			return "", err
+		}
+		code, err := asm.DecodeBinary(rawBin)
+		if err != nil {
+			return "", err
+		}
+		stdout.WriteString(asm.FormatDisasm(asm.Disassemble(code)))
+	case "trace":
+		if len(cmd.Args) < 1 {
+			return "", errors.New("trace: usage trace <file.bin> [max_steps]")
+		}
+		limit := 200
+		if len(cmd.Args) > 1 {
+			n, err := strconv.Atoi(cmd.Args[1])
+			if err != nil || n <= 0 {
+				return "", errors.New("trace: max_steps must be a positive integer")
+			}
+			limit = n
+		}
+		binPath := resolvePath(vc.Cwd, cmd.Args[0])
+		rawBin, err := s.vfsRead(ctx, binPath)
+		if err != nil {
+			return "", err
+		}
+		code, err := asm.DecodeBinary(rawBin)
+		if err != nil {
+			return "", err
+		}
+		sess, err := dbg.New(path.Base(binPath), code)
+		if err != nil {
+			return "", err
+		}
+		stdout.WriteString(sess.Trace(limit))
+	case "debug":
+		return "", errors.New("debug: available only in the interactive shell")
 	case "run":
 		if len(cmd.Args) < 1 {
 			return "", errors.New("run: usage run <prog.bin>")
@@ -613,6 +656,15 @@ func RunREPL(ctx context.Context, sh *ShellEnv, reader *bufio.Reader) {
 			runMiniEditor(ctx, sh, target, reader)
 			continue
 		}
+		if line == "debug" || strings.HasPrefix(line, "debug ") {
+			target := strings.TrimSpace(strings.TrimPrefix(line, "debug"))
+			if target == "" {
+				sh.TTY.WriteConsole(sh.TTY.ActiveIndex(), "debug: usage debug <file.bin>\n")
+			} else {
+				runDebugger(ctx, sh, target, reader)
+			}
+			continue
+		}
 		outText := sh.EvalAndPrint(ctx, line)
 		if outText != "" {
 			sh.TTY.WriteConsole(sh.TTY.ActiveIndex(), outText)
@@ -620,17 +672,22 @@ func RunREPL(ctx context.Context, sh *ShellEnv, reader *bufio.Reader) {
 	}
 }
 
-// readEditedLine reads one input line with history recall and cursor keys.
+// readEditedLine reads one interactive shell input line.
 // The screen buffer is NOT touched while editing: the prompt is already
 // committed in Buf by the REPL loop, echo/redraw go host-only via WriteHost,
 // and the line text is committed to Buf (with "\n") by the caller on Enter.
 func readEditedLine(reader *bufio.Reader, sh *ShellEnv, idx int, vc *tty.VConsole) (string, error) {
+	prompt := fmt.Sprintf("%s@goos:%s$ ", vc.Env["USER"], vc.Cwd)
+	return readEditedLinePrompt(reader, sh, idx, vc, prompt)
+}
+
+// readEditedLinePrompt reads one input line with history recall and cursor keys
+// using the supplied prompt.
+func readEditedLinePrompt(reader *bufio.Reader, sh *ShellEnv, idx int, vc *tty.VConsole, prompt string) (string, error) {
 	var buf []byte
 	pos := 0 // cursor position within buf
 	histIdx := -1
 	var stash string // text being typed, stashed before first Up
-
-	prompt := fmt.Sprintf("%s@goos:%s$ ", vc.Env["USER"], vc.Cwd)
 
 	// redraw repaints the editing line on the host only: CR, clear line,
 	// prompt + buffer, then move the cursor back to position pos.
@@ -772,6 +829,58 @@ func runMiniEditor(ctx context.Context, sh *ShellEnv, filePath string, reader *b
 		default:
 			lines = append(lines, cmdLine)
 			sh.TTY.WriteConsole(sh.TTY.ActiveIndex(), fmt.Sprintf("  +%d: %s\n", len(lines), cmdLine))
+		}
+	}
+}
+
+// runDebugger loads a VM binary and runs an interactive debugger until quit,
+// EOF, context cancellation, or a console switch.
+func runDebugger(ctx context.Context, sh *ShellEnv, filePath string, reader *bufio.Reader) {
+	vc := sh.activeConsole()
+	idx := sh.TTY.ActiveIndex()
+	fullPath := resolvePath(vc.Cwd, filePath)
+	raw, err := sh.vfsRead(ctx, fullPath)
+	if err != nil {
+		sh.TTY.WriteConsole(idx, fmt.Sprintf("debug: %v\n", err))
+		return
+	}
+	code, err := asm.DecodeBinary(raw)
+	if err != nil {
+		sh.TTY.WriteConsole(idx, fmt.Sprintf("debug: %v\n", err))
+		return
+	}
+	sess, err := dbg.New(path.Base(fullPath), code)
+	if err != nil {
+		sh.TTY.WriteConsole(idx, fmt.Sprintf("debug: %v\n", err))
+		return
+	}
+	const prompt = "(dbg) "
+	header := fmt.Sprintf("--- DEBUG %s (type 'help' for commands, 'quit' to exit) ---\n", fullPath)
+	sh.TTY.WriteConsole(idx, header+sess.Regs()+sess.Disasm(sess.CPU().IP, 4))
+	for {
+		if ctx.Err() != nil || sh.TTY.ActiveIndex() != idx {
+			return
+		}
+		sh.TTY.WriteConsole(idx, prompt)
+		line, err := readEditedLinePrompt(reader, sh, idx, vc, prompt)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				sh.TTY.CommitConsoleBuffer(idx, "\n")
+				sh.TTY.WriteHost("\n")
+			}
+			return
+		}
+		if sh.TTY.ActiveIndex() != idx {
+			return
+		}
+		sh.TTY.CommitConsoleBuffer(idx, line+"\n")
+		sh.TTY.WriteHost("\n")
+		out, quit := sess.Exec(line)
+		if out != "" {
+			sh.TTY.WriteConsole(idx, out)
+		}
+		if quit {
+			return
 		}
 	}
 }

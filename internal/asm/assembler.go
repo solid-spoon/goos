@@ -1,6 +1,7 @@
 // Package asm implements a small GoOS assembler. It compiles a text assembly
-// language with labels and forward references using two passes into the GoOS
-// binary format: magic "GOOSB001", uint32 code length, and code bytes.
+// language with labels, forward references, CALL/RET, and data directives
+// (.byte, .word, .ascii, .asciz, .space) using two passes into the GoOS binary
+// format: magic "GOOSB001", uint32 code length, and code bytes.
 package asm
 
 import (
@@ -17,200 +18,362 @@ import (
 // MagicGoOS is the signature of a GoOS executable.
 const MagicGoOS = "GOOSB001"
 
+// maxCodeSize matches the VM loader limit (RAMSize - 256 bytes of stack).
+const maxCodeSize = vm.RAMSize - 256
+
 // Instruction size constants include the opcode and operands, in bytes.
 const (
 	sizeHLT    = 1
-	sizeRegReg = 1 + 8 // MOV reg,reg / LOAD / STORE / ADD / SUB / MUL / CMP
-	sizeAddr   = 1 + 4 // JMP / JE / JNE
-	sizeReg    = 1 + 4 // PUSH / POP
+	sizeRegReg = 1 + 8 // MOV reg,reg/imm, LOAD, STORE, ADD, SUB, MUL, CMP
+	sizeAddr   = 1 + 4 // JMP, JE, JNE, CALL
+	sizeReg    = 1 + 4 // PUSH, POP
 	sizeSys    = 1 + 4 // SYSCALL
 )
 
 // parseReg parses a register token (R0..R7).
 func parseReg(tok string) (uint32, bool) {
-	tok = strings.ToUpper(strings.TrimSuffix(strings.TrimSpace(tok), ","))
+	tok = strings.ToUpper(strings.TrimSpace(tok))
 	if len(tok) == 2 && tok[0] == 'R' && tok[1] >= '0' && tok[1] <= '7' {
 		return uint32(tok[1] - '0'), true
 	}
 	return 0, false
 }
 
-// Assemble compiles GoOS assembly with labels (for example, `loop:`).
-// Invalid registers and unknown instructions are reported during assembly.
-func Assemble(src string) ([]byte, error) {
-	type lineItem struct {
-		raw string
+// stmt is one parsed source line.
+type stmt struct {
+	line  int
+	op    string   // uppercase mnemonic or directive
+	args  []string // operands for instructions and numeric directives
+	data  []byte   // payload for .ascii / .asciz
+	space int      // byte count for .space
+}
+
+// stripComment removes an unquoted ';' or '#' comment.
+func stripComment(line string) string {
+	inQuote := false
+	escaped := false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if inQuote {
+			if escaped {
+				escaped = false
+				continue
+			}
+			switch c {
+			case '\\':
+				escaped = true
+			case '"':
+				inQuote = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inQuote = true
+		case ';', '#':
+			return line[:i]
+		}
 	}
-	var items []lineItem
+	return line
+}
+
+// splitOp splits a line into its first token and the remaining text.
+func splitOp(line string) (string, string) {
+	if i := strings.IndexAny(line, " \t"); i >= 0 {
+		return line[:i], strings.TrimSpace(line[i:])
+	}
+	return line, ""
+}
+
+// splitOperands splits comma/whitespace separated operands.
+func splitOperands(s string) []string {
+	return strings.Fields(strings.ReplaceAll(s, ",", " "))
+}
+
+// instrSize validates an instruction and returns its encoded size.
+func instrSize(op string, args []string) (uint32, error) {
+	switch op {
+	case "HLT", "RET":
+		if len(args) != 0 {
+			return 0, fmt.Errorf("%s takes no operands", op)
+		}
+		return sizeHLT, nil
+	case "MOV":
+		if len(args) != 2 {
+			return 0, fmt.Errorf("MOV expects 2 operands")
+		}
+		if _, ok := parseReg(args[0]); !ok {
+			return 0, fmt.Errorf("expected register, got %q", args[0])
+		}
+		if args[1] == "" {
+			return 0, fmt.Errorf("MOV expects a source operand")
+		}
+		return sizeRegReg, nil
+	case "LOAD", "STORE":
+		if len(args) != 2 {
+			return 0, fmt.Errorf("%s expects 2 operands", op)
+		}
+		if _, ok := parseReg(args[0]); !ok {
+			return 0, fmt.Errorf("expected register, got %q", args[0])
+		}
+		if args[1] == "" {
+			return 0, fmt.Errorf("%s expects an address", op)
+		}
+		return sizeRegReg, nil
+	case "ADD", "SUB", "MUL", "CMP":
+		if len(args) != 2 {
+			return 0, fmt.Errorf("%s expects 2 registers", op)
+		}
+		for _, a := range args {
+			if _, ok := parseReg(a); !ok {
+				return 0, fmt.Errorf("expected register, got %q", a)
+			}
+		}
+		return sizeRegReg, nil
+	case "JMP", "JE", "JNE", "CALL":
+		if len(args) != 1 || args[0] == "" {
+			return 0, fmt.Errorf("%s expects 1 address", op)
+		}
+		return sizeAddr, nil
+	case "PUSH", "POP":
+		if len(args) != 1 {
+			return 0, fmt.Errorf("%s expects 1 register", op)
+		}
+		if _, ok := parseReg(args[0]); !ok {
+			return 0, fmt.Errorf("expected register, got %q", args[0])
+		}
+		return sizeReg, nil
+	case "SYSCALL":
+		if len(args) != 1 || args[0] == "" {
+			return 0, fmt.Errorf("SYSCALL expects 1 number")
+		}
+		return sizeSys, nil
+	default:
+		return 0, fmt.Errorf("unknown instruction: %s", op)
+	}
+}
+
+// Assemble compiles GoOS assembly with labels, CALL/RET, and data directives.
+// Syntax errors report the source line number.
+func Assemble(src string) ([]byte, error) {
+	var stmts []stmt
 	labels := make(map[string]uint32)
+	labelLines := make(map[string]int)
 	var offset uint32
 
-	for _, rawLine := range strings.Split(src, "\n") {
-		if idx := strings.IndexAny(rawLine, ";#"); idx >= 0 {
-			rawLine = rawLine[:idx]
-		}
-		line := strings.TrimSpace(rawLine)
+	for idx, rawLine := range strings.Split(src, "\n") {
+		lineNo := idx + 1
+		line := strings.TrimSpace(stripComment(rawLine))
 		if line == "" {
 			continue
 		}
 		if strings.HasSuffix(line, ":") {
 			lbl := strings.TrimSpace(strings.TrimSuffix(line, ":"))
 			if lbl == "" {
-				return nil, errors.New("empty label")
+				return nil, fmt.Errorf("line %d: empty label", lineNo)
+			}
+			if strings.ContainsAny(lbl, " \t") {
+				return nil, fmt.Errorf("line %d: invalid label %q", lineNo, lbl)
+			}
+			if prev, dup := labelLines[lbl]; dup {
+				return nil, fmt.Errorf("line %d: duplicate label %q (first defined on line %d)", lineNo, lbl, prev)
 			}
 			labels[lbl] = offset
+			labelLines[lbl] = lineNo
 			continue
 		}
-		items = append(items, lineItem{raw: line})
 
-		parts := strings.Fields(strings.ReplaceAll(line, ",", " "))
-		mnem := strings.ToUpper(parts[0])
-		switch mnem {
-		case "HLT":
-			offset += sizeHLT
-		case "MOV":
-			if len(parts) != 3 {
-				return nil, fmt.Errorf("bad MOV: %s", line)
+		tok, rest := splitOp(line)
+		up := strings.ToUpper(tok)
+		st := stmt{line: lineNo, op: up}
+		var size uint32
+		if strings.HasPrefix(up, ".") {
+			switch up {
+			case ".BYTE", ".WORD":
+				st.args = splitOperands(rest)
+				if len(st.args) == 0 {
+					return nil, fmt.Errorf("line %d: %s requires at least one value", lineNo, up)
+				}
+				width := uint32(1)
+				if up == ".WORD" {
+					width = 4
+				}
+				size = uint32(len(st.args)) * width
+			case ".ASCII", ".ASCIZ":
+				s, err := strconv.Unquote(strings.TrimSpace(rest))
+				if err != nil {
+					return nil, fmt.Errorf("line %d: %s expects a quoted string: %w", lineNo, up, err)
+				}
+				data := []byte(s)
+				if up == ".ASCIZ" {
+					data = append(data, 0)
+				}
+				st.data = data
+				size = uint32(len(data))
+			case ".SPACE":
+				args := splitOperands(rest)
+				if len(args) != 1 {
+					return nil, fmt.Errorf("line %d: .SPACE expects one byte count", lineNo)
+				}
+				n, err := strconv.ParseInt(args[0], 0, 64)
+				if err != nil || n < 0 {
+					return nil, fmt.Errorf("line %d: invalid .SPACE count %q", lineNo, args[0])
+				}
+				if n > maxCodeSize {
+					return nil, fmt.Errorf("line %d: .SPACE %d exceeds max code size %d", lineNo, n, maxCodeSize)
+				}
+				st.space = int(n)
+				size = uint32(n)
+			default:
+				return nil, fmt.Errorf("line %d: unknown directive: %s", lineNo, up)
 			}
-			if _, ok := parseReg(parts[1]); !ok {
-				return nil, fmt.Errorf("expected register in %s", line)
+		} else {
+			st.args = splitOperands(rest)
+			var err error
+			size, err = instrSize(up, st.args)
+			if err != nil {
+				return nil, fmt.Errorf("line %d: %w", lineNo, err)
 			}
-			offset += sizeRegReg
-		case "LOAD", "STORE":
-			if len(parts) != 3 {
-				return nil, fmt.Errorf("bad %s: %s", mnem, line)
-			}
-			if _, ok := parseReg(parts[1]); !ok {
-				return nil, fmt.Errorf("expected register in %s", line)
-			}
-			offset += sizeRegReg
-		case "ADD", "SUB", "MUL", "CMP":
-			if len(parts) != 3 {
-				return nil, fmt.Errorf("bad %s: %s", mnem, line)
-			}
-			if _, ok := parseReg(parts[1]); !ok {
-				return nil, fmt.Errorf("expected register in %s", line)
-			}
-			if _, ok := parseReg(parts[2]); !ok {
-				return nil, fmt.Errorf("expected register in %s", line)
-			}
-			offset += sizeRegReg
-		case "JMP", "JE", "JNE":
-			if len(parts) != 2 {
-				return nil, fmt.Errorf("bad %s: %s", mnem, line)
-			}
-			offset += sizeAddr
-		case "PUSH", "POP":
-			if len(parts) != 2 {
-				return nil, fmt.Errorf("bad %s: %s", mnem, line)
-			}
-			if _, ok := parseReg(parts[1]); !ok {
-				return nil, fmt.Errorf("expected register in %s", line)
-			}
-			offset += sizeReg
-		case "SYSCALL":
-			if len(parts) != 2 {
-				return nil, fmt.Errorf("bad SYSCALL: %s", line)
-			}
-			offset += sizeSys
-		default:
-			return nil, fmt.Errorf("unknown instruction: %s", mnem)
 		}
+
+		if uint64(offset)+uint64(size) > uint64(maxCodeSize) {
+			return nil, fmt.Errorf("line %d: program too large (max %d bytes)", lineNo, maxCodeSize)
+		}
+		offset += size
+		stmts = append(stmts, st)
 	}
 
-	var code bytes.Buffer
+	writeU32 := func(buf *bytes.Buffer, v uint32) {
+		var b [4]byte
+		binary.LittleEndian.PutUint32(b[:], v)
+		buf.Write(b[:])
+	}
 	resolveVal := func(tok string) (int64, error) {
 		tok = strings.TrimSpace(tok)
 		if addr, ok := labels[tok]; ok {
 			return int64(addr), nil
 		}
-		return strconv.ParseInt(tok, 0, 64)
+		v, err := strconv.ParseInt(tok, 0, 64)
+		if err != nil {
+			return 0, fmt.Errorf("unresolved label or invalid number %q", tok)
+		}
+		return v, nil
 	}
 
-	for _, it := range items {
-		parts := strings.Fields(strings.ReplaceAll(it.raw, ",", " "))
-		mnem := strings.ToUpper(parts[0])
-		switch mnem {
+	var code bytes.Buffer
+	for _, st := range stmts {
+		switch st.op {
 		case "HLT":
 			code.WriteByte(vm.OpHLT)
+		case "RET":
+			code.WriteByte(vm.OpRET)
 		case "MOV":
-			r1, _ := parseReg(parts[1])
-			if r2, ok := parseReg(parts[2]); ok {
+			r1, _ := parseReg(st.args[0])
+			if r2, ok := parseReg(st.args[1]); ok {
 				code.WriteByte(vm.OpMOVReg)
-				_ = binary.Write(&code, binary.LittleEndian, r1)
-				_ = binary.Write(&code, binary.LittleEndian, r2)
+				writeU32(&code, r1)
+				writeU32(&code, r2)
 			} else {
-				val, err := resolveVal(parts[2])
+				val, err := resolveVal(st.args[1])
 				if err != nil {
-					return nil, fmt.Errorf("bad operand in %s: %w", it.raw, err)
+					return nil, fmt.Errorf("line %d: %w", st.line, err)
 				}
 				code.WriteByte(vm.OpMOVImm)
-				_ = binary.Write(&code, binary.LittleEndian, r1)
-				_ = binary.Write(&code, binary.LittleEndian, uint32(val))
+				writeU32(&code, r1)
+				writeU32(&code, uint32(val))
 			}
 		case "LOAD", "STORE":
-			r1, _ := parseReg(parts[1])
-			addr, err := resolveVal(parts[2])
+			r1, _ := parseReg(st.args[0])
+			addr, err := resolveVal(st.args[1])
 			if err != nil {
-				return nil, fmt.Errorf("bad address in %s: %w", it.raw, err)
+				return nil, fmt.Errorf("line %d: bad address: %w", st.line, err)
 			}
-			if mnem == "LOAD" {
+			if st.op == "LOAD" {
 				code.WriteByte(vm.OpLOAD)
 			} else {
 				code.WriteByte(vm.OpSTORE)
 			}
-			_ = binary.Write(&code, binary.LittleEndian, r1)
-			_ = binary.Write(&code, binary.LittleEndian, uint32(addr))
+			writeU32(&code, r1)
+			writeU32(&code, uint32(addr))
 		case "ADD", "SUB", "MUL", "CMP":
-			r1, _ := parseReg(parts[1])
-			r2, _ := parseReg(parts[2])
-			switch mnem {
+			r1, _ := parseReg(st.args[0])
+			r2, _ := parseReg(st.args[1])
+			var op byte
+			switch st.op {
 			case "ADD":
-				code.WriteByte(vm.OpADD)
+				op = vm.OpADD
 			case "SUB":
-				code.WriteByte(vm.OpSUB)
+				op = vm.OpSUB
 			case "MUL":
-				code.WriteByte(vm.OpMUL)
+				op = vm.OpMUL
 			case "CMP":
-				code.WriteByte(vm.OpCMP)
+				op = vm.OpCMP
 			}
-			_ = binary.Write(&code, binary.LittleEndian, r1)
-			_ = binary.Write(&code, binary.LittleEndian, r2)
-		case "JMP", "JE", "JNE":
-			addr, err := resolveVal(parts[1])
+			code.WriteByte(op)
+			writeU32(&code, r1)
+			writeU32(&code, r2)
+		case "JMP", "JE", "JNE", "CALL":
+			addr, err := resolveVal(st.args[0])
 			if err != nil {
-				return nil, fmt.Errorf("bad label/addr in %s: %w", it.raw, err)
+				return nil, fmt.Errorf("line %d: bad jump target: %w", st.line, err)
 			}
-			switch mnem {
+			var op byte
+			switch st.op {
 			case "JMP":
-				code.WriteByte(vm.OpJMP)
+				op = vm.OpJMP
 			case "JE":
-				code.WriteByte(vm.OpJE)
+				op = vm.OpJE
 			case "JNE":
-				code.WriteByte(vm.OpJNE)
+				op = vm.OpJNE
+			case "CALL":
+				op = vm.OpCALL
 			}
-			_ = binary.Write(&code, binary.LittleEndian, uint32(addr))
+			code.WriteByte(op)
+			writeU32(&code, uint32(addr))
 		case "PUSH", "POP":
-			r1, _ := parseReg(parts[1])
-			if mnem == "PUSH" {
+			r1, _ := parseReg(st.args[0])
+			if st.op == "PUSH" {
 				code.WriteByte(vm.OpPUSH)
 			} else {
 				code.WriteByte(vm.OpPOP)
 			}
-			_ = binary.Write(&code, binary.LittleEndian, r1)
+			writeU32(&code, r1)
 		case "SYSCALL":
-			num, err := resolveVal(parts[1])
+			num, err := resolveVal(st.args[0])
 			if err != nil {
-				return nil, fmt.Errorf("bad syscall num in %s: %w", it.raw, err)
+				return nil, fmt.Errorf("line %d: bad syscall number: %w", st.line, err)
 			}
 			code.WriteByte(vm.OpSYSCALL)
-			_ = binary.Write(&code, binary.LittleEndian, uint32(num))
+			writeU32(&code, uint32(num))
+		case ".BYTE":
+			for _, arg := range st.args {
+				v, err := resolveVal(arg)
+				if err != nil {
+					return nil, fmt.Errorf("line %d: bad .BYTE value: %w", st.line, err)
+				}
+				if v < 0 || v > 0xFF {
+					return nil, fmt.Errorf("line %d: .BYTE value %d out of range 0..255", st.line, v)
+				}
+				code.WriteByte(byte(v))
+			}
+		case ".WORD":
+			for _, arg := range st.args {
+				v, err := resolveVal(arg)
+				if err != nil {
+					return nil, fmt.Errorf("line %d: bad .WORD value: %w", st.line, err)
+				}
+				writeU32(&code, uint32(v))
+			}
+		case ".ASCII", ".ASCIZ":
+			code.Write(st.data)
+		case ".SPACE":
+			code.Write(make([]byte, st.space))
 		}
 	}
 
 	var out bytes.Buffer
 	out.WriteString(MagicGoOS)
-	_ = binary.Write(&out, binary.LittleEndian, uint32(code.Len()))
+	writeU32(&out, uint32(code.Len()))
 	out.Write(code.Bytes())
 	return out.Bytes(), nil
 }

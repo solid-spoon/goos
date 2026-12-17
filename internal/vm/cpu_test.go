@@ -326,3 +326,101 @@ func TestStackUnderflow(t *testing.T) {
 		t.Fatalf("want stack underflow trap, got %q", out)
 	}
 }
+
+func TestCALLRET(t *testing.T) {
+	// R0 = 10; R1 = 5; CALL add -> R0 = 15; print; HLT; add: ADD R0, R1; RET
+	var code []byte
+	code = append(code, movImm(0, 10)...)
+	code = append(code, movImm(1, 5)...)
+	callOff := len(code)
+	code = append(code, addrIns(OpCALL, 0)...)
+	code = append(code, syscallIns(1)...)
+	code = append(code, OpHLT)
+	fnOff := uint32(len(code))
+	code = append(code, regReg(OpADD, 0, 1)...)
+	code = append(code, OpRET)
+	binary.LittleEndian.PutUint32(code[callOff+1:], fnOff)
+
+	c, err := NewCPU(code)
+	if err != nil {
+		t.Fatalf("NewCPU: %v", err)
+	}
+	if out := runSteps(c, 30); out != "15\n" {
+		t.Fatalf("CALL/RET want '15\\n', got %q", out)
+	}
+	if c.SP != RAMSize {
+		t.Fatalf("RET should restore SP, got %d", c.SP)
+	}
+}
+
+func TestSYSCALLExitCode(t *testing.T) {
+	var code []byte
+	code = append(code, movImm(0, 7)...)
+	code = append(code, syscallIns(3)...)
+	code = append(code, syscallIns(1)...) // must not run after exit
+	c, err := NewCPU(code)
+	if err != nil {
+		t.Fatalf("NewCPU: %v", err)
+	}
+	if out := runSteps(c, 10); out != "" {
+		t.Fatalf("exit syscall should print nothing, got %q", out)
+	}
+	if !c.Halted || !c.HasExitCode || c.ExitCode != 7 {
+		t.Fatalf("want halt with exit code 7, got halted=%v has=%v code=%d", c.Halted, c.HasExitCode, c.ExitCode)
+	}
+}
+
+func TestSYSCALLPrintString(t *testing.T) {
+	const strAddr = 15 // MOVImm(9) + SYSCALL(5) + HLT(1)
+	var code []byte
+	code = append(code, movImm(0, strAddr)...)
+	code = append(code, syscallIns(4)...)
+	code = append(code, OpHLT)
+	code = append(code, []byte("Hi!\x00")...)
+	c, err := NewCPU(code)
+	if err != nil {
+		t.Fatalf("NewCPU: %v", err)
+	}
+	if out := runSteps(c, 10); out != "Hi!" {
+		t.Fatalf("print string want 'Hi!', got %q", out)
+	}
+}
+
+func TestSYSCALLPrintStringBounds(t *testing.T) {
+	var code []byte
+	code = append(code, movImm(0, 0xFFFFFFFF)...) // negative address
+	code = append(code, syscallIns(4)...)
+	c, err := NewCPU(code)
+	if err != nil {
+		t.Fatalf("NewCPU: %v", err)
+	}
+	if _, err := c.Step(); err != nil {
+		t.Fatalf("MOV: %v", err)
+	}
+	if _, err := c.Step(); err == nil || !strings.Contains(err.Error(), "string address") {
+		t.Fatalf("want string address trap, got %v", err)
+	}
+}
+
+func TestSYSCALLYield(t *testing.T) {
+	var code []byte
+	code = append(code, movImm(0, 1)...)
+	code = append(code, syscallIns(5)...)
+	code = append(code, OpHLT)
+	c, err := NewCPU(code)
+	if err != nil {
+		t.Fatalf("NewCPU: %v", err)
+	}
+	if _, err := c.Step(); err != nil {
+		t.Fatalf("MOV: %v", err)
+	}
+	if _, err := c.Step(); err != nil {
+		t.Fatalf("SYSCALL yield: %v", err)
+	}
+	if !c.Yielded {
+		t.Fatal("Yielded should be set after SYSCALL 5")
+	}
+	if c.Halted {
+		t.Fatal("SYSCALL 5 must not halt the CPU")
+	}
+}

@@ -201,6 +201,63 @@ func TestOutputBufferIsBounded(t *testing.T) {
 	}
 }
 
+func TestProcessExitCodeSyscall(t *testing.T) {
+	p := NewProcService()
+	var code []byte
+	code = append(code, vm.OpMOVImm)
+	code = binary.LittleEndian.AppendUint32(code, 0)
+	code = binary.LittleEndian.AppendUint32(code, 7)
+	code = append(code, vm.OpSYSCALL)
+	code = binary.LittleEndian.AppendUint32(code, 3)
+	code = append(code, vm.OpHLT)
+
+	pid, err := p.Spawn(0, "exiter", "tty1", code)
+	if err != nil {
+		t.Fatalf("Spawn: %v", err)
+	}
+	p.scheduleQuantum()
+	got, err := p.ExitCode(pid)
+	if err != nil || got != 7 {
+		t.Fatalf("exit code want 7, got %d err=%v", got, err)
+	}
+	if _, done, err := p.GetOutput(pid); err != nil || !done {
+		t.Fatalf("process should be done, done=%v err=%v", done, err)
+	}
+}
+
+func TestYieldEndsQuantumAndRotates(t *testing.T) {
+	p := NewProcService()
+	var yielder []byte
+	yielder = append(yielder, vm.OpMOVImm)
+	yielder = binary.LittleEndian.AppendUint32(yielder, 0)
+	yielder = binary.LittleEndian.AppendUint32(yielder, 1)
+	yielder = append(yielder, vm.OpSYSCALL)
+	yielder = binary.LittleEndian.AppendUint32(yielder, 5)
+	yielder = append(yielder, vm.OpJMP)
+	yielder = binary.LittleEndian.AppendUint32(yielder, 0)
+
+	pid1, _ := p.Spawn(0, "yielder", "tty1", yielder)
+	pid2, _ := p.Spawn(0, "looper", "tty1", loopCode)
+
+	p.scheduleQuantum()
+	ticks := map[int]uint64{}
+	for _, s := range p.Snapshot() {
+		ticks[s.PID] = s.Ticks
+	}
+	if ticks[pid1] != 2 {
+		t.Fatalf("yield should end the quantum after 2 ticks, got %d", ticks[pid1])
+	}
+
+	p.scheduleQuantum()
+	ticks = map[int]uint64{}
+	for _, s := range p.Snapshot() {
+		ticks[s.PID] = s.Ticks
+	}
+	if ticks[pid2] != QuantumTicks {
+		t.Fatalf("next quantum should go to pid2, got ticks=%d", ticks[pid2])
+	}
+}
+
 func TestReapStaleKeepsFreshZombie(t *testing.T) {
 	p := NewProcService()
 	pid, _ := p.Spawn(0, "loop", "tty1", loopCode)

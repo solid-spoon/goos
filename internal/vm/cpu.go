@@ -1,8 +1,10 @@
 // Package vm implements the GoOS virtual machine with 8 registers (R0..R7),
-// 64 KiB of RAM per process, a stack, ZF/CF flags, 17 opcodes, and SYSCALL.
+// 64 KiB of RAM per process, a stack, ZF/CF flags, 19 opcodes, and SYSCALL.
 //
 // The Step execution model lets the scheduler divide execution into quanta
-// and emulate preemptive multitasking.
+// and emulate preemptive multitasking. SYSCALL 3 exits with R0 as code,
+// SYSCALL 4 prints a NUL-terminated string at R0, and SYSCALL 5 yields the
+// rest of the current quantum.
 package vm
 
 import (
@@ -38,9 +40,11 @@ const (
 	OpJMP     byte = 0x20 // addr32
 	OpJE      byte = 0x21 // addr32
 	OpJNE     byte = 0x22 // addr32
+	OpCALL    byte = 0x23 // addr32
+	OpRET     byte = 0x24
 	OpPUSH    byte = 0x30 // reg
 	OpPOP     byte = 0x31 // reg
-	OpSYSCALL byte = 0x40 // imm32 (1=print R0 as int, 2=putc R0)
+	OpSYSCALL byte = 0x40 // imm32 (1=print R0 as int, 2=putc R0, 3=exit R0, 4=print string at R0, 5=yield)
 )
 
 // ErrIllegalOpcode indicates an invalid opcode.
@@ -48,12 +52,15 @@ var ErrIllegalOpcode = errors.New("illegal opcode")
 
 // CPU is a GoOS virtual processor.
 type CPU struct {
-	R      [NumRegs]int32
-	IP     uint32
-	SP     uint32
-	Flags  uint8
-	Halted bool
-	RAM    []byte
+	R           [NumRegs]int32
+	IP          uint32
+	SP          uint32
+	Flags       uint8
+	Halted      bool
+	Yielded     bool // set by SYSCALL 5 to end the current quantum early
+	ExitCode    int  // valid when HasExitCode is true (SYSCALL 3)
+	HasExitCode bool
+	RAM         []byte
 }
 
 // NewCPU creates a CPU with the program loaded at the start of RAM.
@@ -267,6 +274,24 @@ func (c *CPU) Step() (string, error) {
 		if c.Flags&FlagZF == 0 {
 			c.IP = addr
 		}
+	case OpCALL:
+		addr, err := c.readU32()
+		if err != nil {
+			return "", err
+		}
+		if c.SP < 4 {
+			return "", errors.New("stack overflow")
+		}
+		c.SP -= 4
+		binary.LittleEndian.PutUint32(c.RAM[c.SP:c.SP+4], c.IP)
+		c.IP = addr
+	case OpRET:
+		if int(c.SP)+4 > len(c.RAM) {
+			return "", errors.New("stack underflow")
+		}
+		ret := binary.LittleEndian.Uint32(c.RAM[c.SP : c.SP+4])
+		c.SP += 4
+		c.IP = ret
 	case OpPUSH:
 		reg, err := c.readU32()
 		if err != nil {
@@ -303,6 +328,24 @@ func (c *CPU) Step() (string, error) {
 			return fmt.Sprintf("%d\n", c.R[0]), nil
 		case 2:
 			return string(rune(c.R[0])), nil
+		case 3:
+			c.ExitCode = int(c.R[0])
+			c.HasExitCode = true
+			c.Halted = true
+			return "", nil
+		case 4:
+			addr := c.R[0]
+			if addr < 0 || int(addr) >= len(c.RAM) {
+				return "", fmt.Errorf("trap: string address out of RAM bounds (addr=%d)", addr)
+			}
+			end := int(addr)
+			for end < len(c.RAM) && c.RAM[end] != 0 {
+				end++
+			}
+			return string(c.RAM[addr:end]), nil
+		case 5:
+			c.Yielded = true
+			return "", nil
 		default:
 			return "", fmt.Errorf("unknown syscall %d", sysNum)
 		}

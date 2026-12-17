@@ -194,6 +194,104 @@ func TestAssembleEmptyIsValid(t *testing.T) {
 	}
 }
 
+// runAssembled decodes raw, runs it on a VM CPU and collects syscall output.
+func runAssembled(t *testing.T, raw []byte, maxSteps int) string {
+	t.Helper()
+	code := instrBytes(t, raw)
+	c, err := vm.NewCPU(code)
+	if err != nil {
+		t.Fatalf("NewCPU: %v", err)
+	}
+	var out strings.Builder
+	for i := 0; i < maxSteps && !c.Halted; i++ {
+		s, err := c.Step()
+		if err != nil {
+			t.Fatalf("Step: %v", err)
+		}
+		out.WriteString(s)
+	}
+	return out.String()
+}
+
+func TestAssembleDataDirectives(t *testing.T) {
+	src := "MOV R0, msg\nSYSCALL 4\nHLT\nmsg:\n.asciz \"Hi\\n\"\n.word 0x11223344\n.byte 1, 2, 0xFF\n.space 2\n"
+	raw, err := Assemble(src)
+	if err != nil {
+		t.Fatalf("Assemble: %v", err)
+	}
+	code := instrBytes(t, raw)
+	if len(code) != 28 {
+		t.Fatalf("want 28 bytes, got %d", len(code))
+	}
+	if addr := u32(t, code, 5); addr != 15 {
+		t.Fatalf("LOAD msg want address 15, got %d", addr)
+	}
+	if got := string(code[15:19]); got != "Hi\n\x00" {
+		t.Fatalf(".asciz payload want %q, got %q", "Hi\n\x00", got)
+	}
+	if got := u32(t, code, 19); got != 0x11223344 {
+		t.Fatalf(".word want 0x11223344, got 0x%X", got)
+	}
+	wantBytes := []byte{1, 2, 0xFF, 0, 0}
+	if got := string(code[23:28]); got != string(wantBytes) {
+		t.Fatalf(".byte/.space want %v, got %v", wantBytes, []byte(got))
+	}
+	if out := runAssembled(t, raw, 10); out != "Hi\n" {
+		t.Fatalf("program output want %q, got %q", "Hi\n", out)
+	}
+}
+
+func TestAssembleCALLRET(t *testing.T) {
+	src := "MOV R0, 2\nCALL double\nSYSCALL 1\nHLT\ndouble:\nMUL R0, R0\nRET\n"
+	raw, err := Assemble(src)
+	if err != nil {
+		t.Fatalf("Assemble: %v", err)
+	}
+	code := instrBytes(t, raw)
+	// MOV(9) CALL(5) SYSCALL(5) HLT(1) MUL(9) RET(1) = 30 bytes.
+	if len(code) != 30 {
+		t.Fatalf("want 30 bytes, got %d", len(code))
+	}
+	if code[9] != vm.OpCALL {
+		t.Fatalf("want OpCALL at 9, got 0x%02x", code[9])
+	}
+	if addr := u32(t, code, 10); addr != 20 {
+		t.Fatalf("CALL double want target 20, got %d", addr)
+	}
+	if code[20] != vm.OpMUL || code[29] != vm.OpRET {
+		t.Fatalf("double body wrong: mul=0x%02x ret=0x%02x", code[20], code[29])
+	}
+	if out := runAssembled(t, raw, 20); out != "4\n" {
+		t.Fatalf("CALL/RET program output want '4\\n', got %q", out)
+	}
+}
+
+func TestAssembleErrorLineNumbers(t *testing.T) {
+	cases := []struct {
+		src  string
+		want string
+	}{
+		{"HLT\nMOV R0, R9\n", "line 2"},
+		{"MOV R0, 1\nMOV R0, 2\nloop:\nloop:\n", "line 4"},
+		{"HLT\n.byte 300\n", "line 2"},
+		{".ascii \"unterminated\n", "quoted string"},
+		{"RET R0\n", "no operands"},
+		{".space 999999\n", "exceeds"},
+		{"JMP missing\n", "line 1"},
+		{".bogus 1\n", "unknown directive"},
+	}
+	for _, tc := range cases {
+		_, err := Assemble(tc.src)
+		if err == nil {
+			t.Errorf("Assemble(%q) should fail", tc.src)
+			continue
+		}
+		if !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("Assemble(%q) error want %q, got %v", tc.src, tc.want, err)
+		}
+	}
+}
+
 func TestDecodeBinaryHeaderErrors(t *testing.T) {
 	if _, err := DecodeBinary([]byte("NOPE")); err == nil {
 		t.Fatal("DecodeBinary should reject bad magic")

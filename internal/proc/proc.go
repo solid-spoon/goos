@@ -319,7 +319,8 @@ func (p *ProcService) scheduleQuantum() {
 	var syscalls strings.Builder
 	var runErr error
 
-	for ticks < QuantumTicks && !cpu.Halted {
+	cpu.Yielded = false
+	for ticks < QuantumTicks && !cpu.Halted && !cpu.Yielded {
 		out, err := cpu.Step()
 		ticks++
 		if out != "" {
@@ -345,10 +346,13 @@ func (p *ProcService) scheduleQuantum() {
 		chosen.appendOutput(syscalls.String())
 	}
 	if cpu.Halted {
-		if runErr != nil {
+		switch {
+		case runErr != nil:
 			chosen.appendOutput(fmt.Sprintf("[trap: %v]\n", runErr))
 			chosen.Exit = ExitTrap
-		} else {
+		case cpu.HasExitCode:
+			chosen.Exit = cpu.ExitCode
+		default:
 			chosen.Exit = ExitOK
 		}
 		chosen.State = StateZombie
