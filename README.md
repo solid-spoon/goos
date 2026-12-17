@@ -68,6 +68,7 @@ filesystem and process operations use `kernel.Call` and `kernel.Cast`.
 | `asm <file>` | Assemble source to `.bin` |
 | `run <file>` | Execute an assembled program |
 | `ps` / `top` | Show processes / live process view |
+| `jobs` | List background shell pipelines |
 | `grep [-v] <pat>` | Filter lines |
 | `wc [-l \| -w \| -c]` | Count lines, words or bytes |
 | `history` | Show command history |

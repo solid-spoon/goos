@@ -3,6 +3,7 @@ package kernel
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -171,6 +172,29 @@ func TestUnsubscribeStopsDelivery(t *testing.T) {
 	if n := len(ch1); n != 0 {
 		t.Fatalf("unsubscribed channel received %d message(s)", n)
 	}
+}
+
+func TestPublishUnsubscribeConcurrent(t *testing.T) {
+	k := NewKernel()
+	var wg sync.WaitGroup
+	for i := 0; i < 32; i++ {
+		ch, unsub := k.Subscribe("race.topic", 1)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 200; j++ {
+				k.Publish("race.topic", "event")
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			unsub()
+			unsub() // unsubscribe must be idempotent
+			for range ch {
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 // panicModule panics in Run; the supervisor should restart it.

@@ -1,6 +1,8 @@
 package proc
 
 import (
+	"encoding/binary"
+	"strings"
 	"testing"
 	"time"
 
@@ -138,6 +140,64 @@ func TestReapStaleGraceZero(t *testing.T) {
 	}
 	if p.ProcCount() != 0 {
 		t.Fatalf("table should be empty, got %d", p.ProcCount())
+	}
+}
+
+func TestSchedulerRoundRobin(t *testing.T) {
+	p := NewProcService()
+	pid1, _ := p.Spawn(0, "loop1", "tty1", loopCode)
+	pid2, _ := p.Spawn(0, "loop2", "tty1", loopCode)
+
+	p.scheduleQuantum()
+	p.scheduleQuantum()
+	p.scheduleQuantum()
+
+	ticks := map[int]uint64{}
+	for _, s := range p.Snapshot() {
+		ticks[s.PID] = s.Ticks
+	}
+	if ticks[pid1] != 2*QuantumTicks || ticks[pid2] != QuantumTicks {
+		t.Fatalf("round-robin ticks want pid1=%d pid2=%d, got %v",
+			2*QuantumTicks, QuantumTicks, ticks)
+	}
+}
+
+func TestOutputBufferIsBounded(t *testing.T) {
+	p := NewProcService()
+	// loop: MOV R0, 65; SYSCALL 2 (putc); JMP loop
+	var code []byte
+	code = append(code, vm.OpMOVImm)
+	code = binary.LittleEndian.AppendUint32(code, 0)
+	code = binary.LittleEndian.AppendUint32(code, 65)
+	code = append(code, vm.OpSYSCALL)
+	code = binary.LittleEndian.AppendUint32(code, 2)
+	code = append(code, vm.OpJMP)
+	code = binary.LittleEndian.AppendUint32(code, 9)
+
+	pid, err := p.Spawn(0, "spammer", "tty1", code)
+	if err != nil {
+		t.Fatalf("Spawn: %v", err)
+	}
+	// Each iteration emits one byte every two instructions; enough quanta to exceed the cap.
+	for i := 0; i < 1500; i++ {
+		p.scheduleQuantum()
+	}
+	out, done, err := p.GetOutput(pid)
+	if err != nil {
+		t.Fatalf("GetOutput: %v", err)
+	}
+	if done {
+		t.Fatal("spammer loop should still be running")
+	}
+	if !strings.HasSuffix(out, outputTruncatedNotice) {
+		t.Fatalf("output should end with truncation notice, got suffix %q", out[len(out)-32:])
+	}
+	body := strings.TrimSuffix(out, outputTruncatedNotice)
+	if len(body) != MaxOutputBytes {
+		t.Fatalf("bounded output want %d bytes, got %d", MaxOutputBytes, len(body))
+	}
+	if strings.Trim(body, "A") != "" {
+		t.Fatal("bounded output should contain only emitted bytes")
 	}
 }
 

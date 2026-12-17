@@ -336,6 +336,46 @@ func TestShellBackgroundEcho(t *testing.T) {
 	if out != "[bg] started\n" {
 		t.Fatalf("bg echo: %q", out)
 	}
+	// Its output is delivered to the console once it finishes.
+	sh.Wait()
+	if got := sh.TTY.Console(0).Buf.String(); !strings.Contains(got, "bg-test\n") {
+		t.Fatalf("background output missing from console, got %q", got)
+	}
+}
+
+func TestShellBackgroundIsolatedState(t *testing.T) {
+	sh, cancel := testEnv(t)
+	defer cancel()
+
+	out := eval(t, sh, "cd /tmp | pwd &")
+	if out != "[bg] started\n" {
+		t.Fatalf("bg pipeline: %q", out)
+	}
+	sh.Wait()
+	// The background subshell changed its own cwd; the foreground console did not.
+	if got := eval(t, sh, "pwd"); got != "/home/user\n" {
+		t.Fatalf("foreground cwd changed: %q", got)
+	}
+	if got := sh.TTY.Console(0).Buf.String(); !strings.Contains(got, "/tmp\n") {
+		t.Fatalf("background pwd output missing, got %q", got)
+	}
+	jobs := eval(t, sh, "jobs")
+	if !strings.Contains(jobs, "DONE") || !strings.Contains(jobs, "cd /tmp | pwd &") {
+		t.Fatalf("jobs should list completed pipeline, got %q", jobs)
+	}
+}
+
+func TestShellBackgroundErrorDelivered(t *testing.T) {
+	sh, cancel := testEnv(t)
+	defer cancel()
+
+	if out := eval(t, sh, "cd /no/such/dir &"); out != "[bg] started\n" {
+		t.Fatalf("bg error cmd: %q", out)
+	}
+	sh.Wait()
+	if got := sh.TTY.Console(0).Buf.String(); !strings.Contains(got, "error:") {
+		t.Fatalf("background error missing from console, got %q", got)
+	}
 }
 
 func TestShellRunTimeout(t *testing.T) {

@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/solid-spoon/goos/internal/asm"
@@ -44,6 +46,57 @@ type Env struct {
 type ShellEnv struct {
 	Env
 	TTYIdx int
+
+	jobMu     sync.Mutex
+	nextJobID int
+	jobs      map[int]*bgJob
+	bgWG      sync.WaitGroup
+}
+
+// bgJob tracks a background shell pipeline started with `&`.
+type bgJob struct {
+	ID      int
+	Command string
+	Done    bool
+}
+
+// startJob registers a background pipeline and returns its job ID.
+func (s *ShellEnv) startJob(command string) int {
+	s.jobMu.Lock()
+	defer s.jobMu.Unlock()
+	if s.jobs == nil {
+		s.jobs = make(map[int]*bgJob)
+	}
+	s.nextJobID++
+	id := s.nextJobID
+	s.jobs[id] = &bgJob{ID: id, Command: command}
+	return id
+}
+
+// finishJob marks a background pipeline as completed.
+func (s *ShellEnv) finishJob(id int) {
+	s.jobMu.Lock()
+	defer s.jobMu.Unlock()
+	if j, ok := s.jobs[id]; ok {
+		j.Done = true
+	}
+}
+
+// jobSnapshot returns the background job table sorted by job ID.
+func (s *ShellEnv) jobSnapshot() []bgJob {
+	s.jobMu.Lock()
+	defer s.jobMu.Unlock()
+	out := make([]bgJob, 0, len(s.jobs))
+	for _, j := range s.jobs {
+		out = append(out, *j)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+// Wait blocks until all background shell pipelines have completed.
+func (s *ShellEnv) Wait() {
+	s.bgWG.Wait()
 }
 
 // NewEnv creates a shell environment.
@@ -70,7 +123,11 @@ func (s *ShellEnv) EvalLine(ctx context.Context, line string) (string, error) {
 
 // evalPipeline runs a pipeline synchronously, passing each stage output to the next as stdin.
 func (s *ShellEnv) evalPipeline(ctx context.Context, pl Pipeline) (string, error) {
-	vc := s.activeConsole()
+	return s.evalPipelineOn(ctx, pl, s.activeConsole())
+}
+
+// evalPipelineOn runs a pipeline against the given console state.
+func (s *ShellEnv) evalPipelineOn(ctx context.Context, pl Pipeline, vc *tty.VConsole) (string, error) {
 	var stdin string
 	for i, cmd := range pl.Stages {
 		out, err := s.execStage(ctx, cmd, stdin, vc)
@@ -86,22 +143,67 @@ func (s *ShellEnv) evalPipeline(ctx context.Context, pl Pipeline) (string, error
 	return stdin, nil
 }
 
+// cloneConsole snapshots console state for a background subshell so it cannot
+// race with the foreground on Cwd/Env/History.
+func cloneConsole(vc *tty.VConsole) *tty.VConsole {
+	env := make(map[string]string, len(vc.Env))
+	for k, val := range vc.Env {
+		env[k] = val
+	}
+	return &tty.VConsole{
+		Name:    vc.Name,
+		History: append([]string(nil), vc.History...),
+		Cwd:     vc.Cwd,
+		Env:     env,
+	}
+}
+
+// pipelineString renders a pipeline for the jobs table.
+func pipelineString(pl Pipeline) string {
+	parts := make([]string, 0, len(pl.Stages))
+	for _, st := range pl.Stages {
+		parts = append(parts, strings.Join(append([]string{st.Name}, st.Args...), " "))
+	}
+	return strings.Join(parts, " | ") + " &"
+}
+
 // evalBackground runs a pipeline in a background goroutine.
 // `run <bin> &` starts a VM process in the background.
 func (s *ShellEnv) evalBackground(ctx context.Context, pl Pipeline) (string, error) {
 	vc := s.activeConsole()
 	if len(pl.Stages) == 1 && pl.Stages[0].Name == "run" && len(pl.Stages[0].Args) >= 1 {
 		binPath := resolvePath(vc.Cwd, expandVars(pl.Stages[0].Args[0], vc.Env))
-		if rawBin, err := s.vfsRead(ctx, binPath); err == nil {
-			if code, err := asm.DecodeBinary(rawBin); err == nil {
-				if pid, err := s.procSpawn(ctx, 1, path.Base(binPath)+"&", vc.Name, code); err == nil {
-					return fmt.Sprintf("[bg] started pid %d\n", pid), nil
-				}
-			}
+		rawBin, err := s.vfsRead(ctx, binPath)
+		if err != nil {
+			return "", err
 		}
+		code, err := asm.DecodeBinary(rawBin)
+		if err != nil {
+			return "", err
+		}
+		pid, err := s.procSpawn(ctx, 1, path.Base(binPath)+"&", vc.Name, code)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("[bg] started pid %d\n", pid), nil
 	}
+	jobVC := cloneConsole(vc)
+	consoleIdx := s.TTY.ActiveIndex()
+	jobID := s.startJob(pipelineString(pl))
+	s.bgWG.Add(1)
 	go func() {
-		_, _ = s.evalPipeline(ctx, pl)
+		defer s.bgWG.Done()
+		defer s.finishJob(jobID)
+		out, err := s.evalPipelineOn(ctx, pl, jobVC)
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return
+			}
+			out = fmt.Sprintf("error: %v\n", err)
+		}
+		if out != "" {
+			s.TTY.WriteConsole(consoleIdx, out)
+		}
 	}()
 	return "[bg] started\n", nil
 }
@@ -117,7 +219,7 @@ func (s *ShellEnv) execStage(ctx context.Context, cmd Command, stdin string, vc 
 	var stdout strings.Builder
 	switch cmd.Name {
 	case "help":
-		stdout.WriteString("Commands: help clear ls cd pwd mkdir cat echo rm cp ps kill asm run top sync edit shutdown\n")
+		stdout.WriteString("Commands: help clear ls cd pwd mkdir cat echo rm cp ps kill jobs asm run top sync edit shutdown\n")
 		stdout.WriteString("Features: pipes (|), redirect (> >>), background (&), Alt+1..3 virtual consoles\n")
 		stdout.WriteString("Extras: grep [-v] pat, wc [-l|-w|-c], history, fg <pid>, reap, uptime\n")
 	case "clear":
@@ -197,6 +299,14 @@ func (s *ShellEnv) execStage(ctx context.Context, cmd Command, stdin string, vc 
 	case "history":
 		for i, h := range vc.History {
 			stdout.WriteString(fmt.Sprintf("%4d  %s\n", i+1, h))
+		}
+	case "jobs":
+		for _, j := range s.jobSnapshot() {
+			state := "RUNNING"
+			if j.Done {
+				state = "DONE"
+			}
+			stdout.WriteString(fmt.Sprintf("[%d] %-7s %s\n", j.ID, state, j.Command))
 		}
 	case "rm":
 		if len(cmd.Args) < 1 {

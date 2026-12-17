@@ -175,29 +175,33 @@ func (k *Kernel) Subscribe(topic string, buf int) (<-chan Message, func()) {
 	k.subs[topic] = append(k.subs[topic], subEntry{id: id, ch: ch})
 	k.mu.Unlock()
 
+	var once sync.Once
+
 	unsub := func() {
-		k.mu.Lock()
-		list := k.subs[topic]
-		for i, item := range list {
-			if item.id == id {
-				k.subs[topic] = append(list[:i], list[i+1:]...)
-				close(item.ch)
-				break
+		once.Do(func() {
+			k.mu.Lock()
+			defer k.mu.Unlock()
+			list := k.subs[topic]
+			for i, item := range list {
+				if item.id == id {
+					k.subs[topic] = append(list[:i], list[i+1:]...)
+					close(item.ch)
+					return
+				}
 			}
-		}
-		k.mu.Unlock()
+		})
 	}
 	return ch, unsub
 }
 
 // Publish broadcasts an event to all topic subscribers without blocking.
+// Sends happen under the read lock so unsubscribe cannot close a channel
+// concurrently with a send.
 func (k *Kernel) Publish(topic string, payload any) {
-	k.mu.RLock()
-	list := append([]subEntry(nil), k.subs[topic]...)
-	k.mu.RUnlock()
-
 	msg := Message{Kind: MsgEvent, Action: topic, Payload: payload}
-	for _, item := range list {
+	k.mu.RLock()
+	defer k.mu.RUnlock()
+	for _, item := range k.subs[topic] {
 		select {
 		case item.ch <- msg:
 		default:

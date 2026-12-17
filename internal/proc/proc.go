@@ -29,6 +29,13 @@ const QuantumTicks = 100
 // MaxProcs is the process table limit, including zombies.
 const MaxProcs = 256
 
+// MaxOutputBytes caps the per-process output buffer so a runaway program
+// cannot exhaust host memory.
+const MaxOutputBytes = 64 * 1024
+
+// outputTruncatedNotice is appended once when a process exceeds MaxOutputBytes.
+const outputTruncatedNotice = "\n[output truncated]\n"
+
 // ZombieGrace is how long an exited process remains available for its parent to
 // collect its output and exit code before the cleanup worker reaps it.
 const ZombieGrace = 2 * time.Second
@@ -42,17 +49,18 @@ const (
 
 // PCB is a process control block.
 type PCB struct {
-	PID      int
-	PPID     int
-	Name     string
-	TTY      string
-	State    ProcState
-	CPUTime  time.Duration
-	Ticks    uint64
-	Exit     int       // exit code; -1 while the process is running
-	ExitedAt time.Time // time the process entered the ZOMBIE state
-	cpu      *vm.CPU
-	outBuf   *strings.Builder
+	PID          int
+	PPID         int
+	Name         string
+	TTY          string
+	State        ProcState
+	CPUTime      time.Duration
+	Ticks        uint64
+	Exit         int       // exit code; -1 while the process is running
+	ExitedAt     time.Time // time the process entered the ZOMBIE state
+	cpu          *vm.CPU
+	outBuf       *strings.Builder
+	outTruncated bool
 }
 
 // ProcInfo is a process snapshot for ps and top.
@@ -70,10 +78,38 @@ type ProcInfo struct {
 
 // ProcService contains the process table and scheduler.
 type ProcService struct {
-	mu      sync.Mutex
-	nextPID int
-	procs   map[int]*PCB
-	kernel  *kernel.Kernel
+	mu             sync.Mutex
+	nextPID        int
+	scheduleCursor int // last PID scheduled; next READY PID above it runs next
+	procs          map[int]*PCB
+	kernel         *kernel.Kernel
+}
+
+// appendOutput appends to the bounded output buffer. The caller must hold p.mu.
+func (pcb *PCB) appendOutput(s string) {
+	if s == "" || pcb.outTruncated {
+		return
+	}
+	room := MaxOutputBytes - pcb.outBuf.Len()
+	if room <= 0 {
+		pcb.outTruncated = true
+		return
+	}
+	if len(s) > room {
+		s = s[:room]
+		pcb.outTruncated = true
+	}
+	pcb.outBuf.WriteString(s)
+}
+
+// outputString returns the buffered output plus a notice when it was capped.
+// The caller must hold p.mu.
+func (pcb *PCB) outputString() string {
+	s := pcb.outBuf.String()
+	if pcb.outTruncated {
+		s += outputTruncatedNotice
+	}
+	return s
 }
 
 // NewProcService creates an empty process manager.
@@ -124,6 +160,8 @@ func (p *ProcService) Spawn(ppid int, name, ttyName string, code []byte) (int, e
 }
 
 // Kill terminates a process with ExitKill and moves it to ZOMBIE until it is reaped.
+// It does not touch the PCB's CPU: the scheduler checks the zombie state after a
+// quantum and discards its results, so killing never races with VM execution.
 func (p *ProcService) Kill(pid int) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -137,9 +175,6 @@ func (p *ProcService) Kill(pid int) error {
 	pcb.State = StateZombie
 	pcb.Exit = ExitKill
 	pcb.ExitedAt = time.Now()
-	if pcb.cpu != nil {
-		pcb.cpu.Halted = true
-	}
 	return nil
 }
 
@@ -157,7 +192,7 @@ func (p *ProcService) Snapshot() []ProcInfo {
 			State:   pcb.State,
 			CPUTime: pcb.CPUTime,
 			Ticks:   pcb.Ticks,
-			Output:  pcb.outBuf.String(),
+			Output:  pcb.outputString(),
 			Exit:    pcb.Exit,
 		})
 	}
@@ -173,7 +208,7 @@ func (p *ProcService) GetOutput(pid int) (string, bool, error) {
 	if !ok {
 		return "", false, fmt.Errorf("no such process: %d", pid)
 	}
-	return pcb.outBuf.String(), pcb.State == StateZombie, nil
+	return pcb.outputString(), pcb.State == StateZombie, nil
 }
 
 // ExitCode returns the exit code, or -1 while the process is running.
@@ -236,23 +271,41 @@ func (p *ProcService) ReapStale(grace time.Duration) int {
 	return n
 }
 
-// scheduleQuantum executes one quantum (up to QuantumTicks instructions)
-// for the next READY process, using round-robin order by PID.
-// Processes that halt or trap become ZOMBIEs with an exit code.
-func (p *ProcService) scheduleQuantum() {
-	p.mu.Lock()
-	var chosen *PCB
+// pickNextReadyLocked returns the next READY process in round-robin PID order
+// starting after scheduleCursor, wrapping around to the lowest READY PID.
+// The caller must hold p.mu.
+func (p *ProcService) pickNextReadyLocked() *PCB {
 	pids := make([]int, 0, len(p.procs))
 	for pid := range p.procs {
 		pids = append(pids, pid)
 	}
 	sort.Ints(pids)
+	var first *PCB
 	for _, pid := range pids {
-		if pcb := p.procs[pid]; pcb.State == StateReady {
-			chosen = pcb
-			break
+		pcb := p.procs[pid]
+		if pcb.State != StateReady {
+			continue
+		}
+		if first == nil {
+			first = pcb
+		}
+		if pid > p.scheduleCursor {
+			p.scheduleCursor = pid
+			return pcb
 		}
 	}
+	if first != nil {
+		p.scheduleCursor = first.PID
+	}
+	return first
+}
+
+// scheduleQuantum executes one quantum (up to QuantumTicks instructions)
+// for the next READY process, rotating round-robin by PID.
+// Processes that halt or trap become ZOMBIEs with an exit code.
+func (p *ProcService) scheduleQuantum() {
+	p.mu.Lock()
+	chosen := p.pickNextReadyLocked()
 	if chosen == nil {
 		p.mu.Unlock()
 		return
@@ -281,14 +334,19 @@ func (p *ProcService) scheduleQuantum() {
 	elapsed := time.Since(start)
 
 	p.mu.Lock()
+	if chosen.State == StateZombie {
+		// Killed while the quantum was running; keep Kill's state and discard output.
+		p.mu.Unlock()
+		return
+	}
 	chosen.Ticks += ticks
 	chosen.CPUTime += elapsed
 	if syscalls.Len() > 0 {
-		chosen.outBuf.WriteString(syscalls.String())
+		chosen.appendOutput(syscalls.String())
 	}
 	if cpu.Halted {
 		if runErr != nil {
-			chosen.outBuf.WriteString(fmt.Sprintf("[trap: %v]\n", runErr))
+			chosen.appendOutput(fmt.Sprintf("[trap: %v]\n", runErr))
 			chosen.Exit = ExitTrap
 		} else {
 			chosen.Exit = ExitOK
@@ -298,11 +356,13 @@ func (p *ProcService) scheduleQuantum() {
 	} else {
 		chosen.State = StateReady
 	}
+	exited := cpu.Halted
+	exitCode := chosen.Exit
 	p.mu.Unlock()
 
-	if cpu.Halted && p.kernel != nil {
+	if exited && p.kernel != nil {
 		p.kernel.Publish(kernel.TopicProcExit, map[string]any{
-			"pid": chosen.PID, "name": chosen.Name, "exit": chosen.Exit,
+			"pid": chosen.PID, "name": chosen.Name, "exit": exitCode,
 		})
 	}
 }

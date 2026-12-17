@@ -313,3 +313,73 @@ func TestInitSamplePrograms(t *testing.T) {
 		t.Fatalf("sum10.bin: %v err=%v", b, err)
 	}
 }
+
+func TestInitSampleProgramsPreservesUserFiles(t *testing.T) {
+	v := NewEmpty()
+	v.InitSamplePrograms("original source", []byte{1, 2, 3})
+	if err := v.WriteFile("/home/user/demo.asm", []byte("user edit"), false); err != nil {
+		t.Fatalf("edit demo.asm: %v", err)
+	}
+	// Rebooting must not overwrite user content; missing seed files are recreated.
+	v.InitSamplePrograms("original source", []byte{1, 2, 3})
+	b, err := v.ReadFile("/home/user/demo.asm")
+	if err != nil || string(b) != "user edit" {
+		t.Fatalf("demo.asm should keep user edit, got %q err=%v", b, err)
+	}
+	b, err = v.ReadFile("/bin/sum10.bin")
+	if err != nil || len(b) != 3 {
+		t.Fatalf("sum10.bin should remain, got %d bytes err=%v", len(b), err)
+	}
+	if err := v.Remove("/bin/sum10.bin"); err != nil {
+		t.Fatalf("remove sum10.bin: %v", err)
+	}
+	v.InitSamplePrograms("new source", []byte{9})
+	b, err = v.ReadFile("/bin/sum10.bin")
+	if err != nil || len(b) != 1 || b[0] != 9 {
+		t.Fatalf("missing sum10.bin should be recreated, got %v err=%v", b, err)
+	}
+	b, err = v.ReadFile("/home/user/demo.asm")
+	if err != nil || string(b) != "user edit" {
+		t.Fatalf("demo.asm must still keep user edit, got %q err=%v", b, err)
+	}
+}
+
+func TestSaveImageAtomicReplacesAndLeavesNoTempFiles(t *testing.T) {
+	dir := t.TempDir()
+	img := filepath.Join(dir, "disk.img")
+	v, err := NewVFSService(img)
+	if err != nil {
+		t.Fatalf("NewVFSService: %v", err)
+	}
+	if err := v.WriteFile("/home/user/a.txt", []byte("one"), false); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.SaveImage(); err != nil {
+		t.Fatalf("first SaveImage: %v", err)
+	}
+	if err := v.WriteFile("/home/user/a.txt", []byte("two"), false); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.SaveImage(); err != nil {
+		t.Fatalf("second SaveImage: %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "disk.img" {
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("SaveImage left stray files: %v", names)
+	}
+	v2, err := NewVFSService(img)
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	b, err := v2.ReadFile("/home/user/a.txt")
+	if err != nil || string(b) != "two" {
+		t.Fatalf("reload want 'two', got %q err=%v", b, err)
+	}
+}

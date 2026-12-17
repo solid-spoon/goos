@@ -109,6 +109,8 @@ func main() {
 	}
 
 	shell.RunREPL(ctx, repl, bufio.NewReader(os.Stdin))
+	// Let canceled background pipelines finish before persisting the disk.
+	repl.Wait()
 
 	// Gracefully save the disk, restore the terminal, and wait for modules.
 	_ = vfsSvc.SaveImage()

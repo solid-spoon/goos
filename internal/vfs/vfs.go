@@ -15,6 +15,7 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -123,14 +124,21 @@ func (v *VFSService) initTree(now time.Time) {
 }
 
 // InitSamplePrograms places the sample source and assembled binary in the VFS.
+// Existing files are preserved so user edits survive reboots.
 // Called from main after assembly; the assembler is passed in externally
 // so vfs does not depend on the asm package.
 func (v *VFSService) InitSamplePrograms(sampleASM string, sumBin []byte) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	now := time.Now()
-	_ = v.writeFileLocked("/home/user/demo.asm", []byte(sampleASM), "-rw-r--r--", now)
-	_ = v.writeFileLocked("/bin/sum10.bin", sumBin, "-rwxr-xr-x", now)
+	seed := func(p string, data []byte, mode string) {
+		if _, err := v.walkLocked(p); err == nil {
+			return
+		}
+		_ = v.writeFileLocked(p, data, mode, now)
+	}
+	seed("/home/user/demo.asm", []byte(sampleASM), "-rw-r--r--")
+	seed("/bin/sum10.bin", sumBin, "-rwxr-xr-x")
 }
 
 func cleanVPath(p string) string {
@@ -408,7 +416,38 @@ func (v *VFSService) SaveImage() error {
 		_ = binary.Write(&buf, binary.LittleEndian, uint32(len(e.data)))
 		buf.Write(e.data)
 	}
-	return os.WriteFile(imgPath, buf.Bytes(), 0o600)
+	// Persist atomically: write a temp file in the destination directory, sync it,
+	// then rename over the old image so a crash never leaves a half-written disk.
+	tmp, err := os.CreateTemp(filepath.Dir(imgPath), "."+filepath.Base(imgPath)+".tmp-*")
+	if err != nil {
+		return fmt.Errorf("save disk image: %w", err)
+	}
+	tmpName := tmp.Name()
+	cleanup := func() { _ = os.Remove(tmpName) }
+	if _, err := tmp.Write(buf.Bytes()); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return fmt.Errorf("save disk image: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return fmt.Errorf("save disk image: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		return fmt.Errorf("save disk image: %w", err)
+	}
+	if err := os.Rename(tmpName, imgPath); err != nil {
+		cleanup()
+		return fmt.Errorf("save disk image: %w", err)
+	}
+	// Best-effort directory sync so the rename itself is durable.
+	if dir, err := os.Open(filepath.Dir(imgPath)); err == nil {
+		_ = dir.Sync()
+		_ = dir.Close()
+	}
+	return nil
 }
 
 func (v *VFSService) loadImageLocked() error {

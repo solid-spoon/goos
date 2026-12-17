@@ -54,6 +54,7 @@ type TTYManager struct {
 	active   int
 	consoles [3]*VConsole
 	out      io.Writer
+	outMu    sync.Mutex // serializes host output across REPL and background jobs
 }
 
 // NewTTYManager creates a manager with three consoles.
@@ -143,6 +144,8 @@ func (t *TTYManager) WriteHost(s string) {
 	if t.out == nil {
 		return
 	}
+	t.outMu.Lock()
+	defer t.outMu.Unlock()
 	fmt.Fprint(t.out, normalizeNewlines(s))
 }
 
@@ -167,6 +170,8 @@ func (t *TTYManager) writeHost(s string) {
 	if t.out == nil {
 		return
 	}
+	t.outMu.Lock()
+	defer t.outMu.Unlock()
 	fmt.Fprint(t.out, normalizeNewlines(s))
 }
 
@@ -175,6 +180,8 @@ func (t *TTYManager) renderToHost(ttyName, content string) {
 	if t.out == nil {
 		return
 	}
+	t.outMu.Lock()
+	defer t.outMu.Unlock()
 	fmt.Fprintf(t.out, "\x1b[2J\x1b[H[%s | Alt+1..3: switch tty]\r\n%s", ttyName, normalizeNewlines(content))
 }
 
